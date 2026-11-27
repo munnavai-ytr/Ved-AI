@@ -844,6 +844,7 @@ fun ChatScreen(
           showCodeModeSuggestion = uiState.showCodeModeSuggestion,
           onAcceptCodeModeSuggestion = viewModel::acceptCodeModeSuggestion,
           onDismissCodeModeSuggestion = viewModel::dismissCodeModeSuggestion,
+          isPreparingAttachments = uiState.isPreparingAttachments,
         )
       }
     }

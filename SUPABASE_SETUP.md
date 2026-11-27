@@ -20,7 +20,7 @@ Because external cloud infrastructure cannot be provisioned automatically from t
 ## 3. Create the `chat-attachments` Bucket & Apply RLS Policies
 1. In your Supabase Dashboard, open **SQL Editor → New query**.
 2. Copy and paste the full contents of `supabase/migrations/001_chat_attachments_storage.sql` from this repository:
-   - Creates the private `chat-attachments` storage bucket (100 MB file size limit).
+   - Creates the private `chat-attachments` storage bucket (500 MB file size limit; note Supabase free-tier projects enforce a 50 MB standard upload cap).
    - Enables Row Level Security (RLS) on `storage.objects`.
    - Restricts `INSERT`, `SELECT`, `UPDATE`, and `DELETE` so each anonymous user can only access objects stored under their own `auth.uid()` folder prefix.
 3. Click **Run** and verify it succeeds with zero errors.
@@ -41,5 +41,5 @@ Because external cloud infrastructure cannot be provisioned automatically from t
 ## 5. How Large Files Flow at Runtime
 - **≤ 4 MB:** Sent directly as inline base64 data to Gemini.
 - **4 MB – 15 MB:** Uploaded via the **Gemini Files API** (`fileData.fileUri`) and cached for up to 48 hours.
-- **> 15 MB:** Uploaded in the background to **Supabase Storage** (`chat-attachments`) with live progress & retry UI, stored via `storageUrl` on `MessageAttachmentEntity`, and uploaded to **Gemini Files API** when dispatched to Gemini.
-- **`.zip` archives:** Extracted locally with Zip-Slip & 50 MB Zip-Bomb safeguards into individual attachments you can review before sending.
+- **> 15 MB (up to 500 MB):** Uploaded in the background to **Supabase Storage** (`chat-attachments`) with live progress & retry UI, stored via `storageUrl` on `MessageAttachmentEntity`, and uploaded to **Gemini Files API** when dispatched to Gemini. If Supabase upload is not configured or fails, Gemini requests automatically fall back to the Gemini Files API directly.
+- **`.zip` archives:** Stream-extracted locally with Zip-Slip path traversal protection and noisy VCS/build directory filtering (`node_modules`, `.git`, `dist`, `build`, etc.) into individual attachments — supporting full codebases with hundreds of files.

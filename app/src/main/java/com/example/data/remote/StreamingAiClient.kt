@@ -482,7 +482,12 @@ class StreamingAiClient(
       val msgAttachments = attachmentsByMessageId[msg.id].orEmpty()
 
       val combinedText =
-        buildMessageTextWithTextAttachments(msg.content, msgAttachments, textContentByPath)
+        buildMessageTextWithTextAttachments(
+          baseContent = msg.content,
+          attachments = msgAttachments,
+          textContentByPath = textContentByPath,
+          maxTotalChars = GEMINI_TEXT_ATTACHMENTS_CHAR_BUDGET,
+        )
       if (combinedText.isNotBlank()) {
         partsArray.put(JSONObject().put("text", combinedText))
       }
@@ -606,9 +611,10 @@ class StreamingAiClient(
       if (msg.isError) continue
       val combinedText =
         buildMessageTextWithTextAttachments(
-          msg.content,
-          attachmentsByMessageId[msg.id].orEmpty(),
-          textContentByPath,
+          baseContent = msg.content,
+          attachments = attachmentsByMessageId[msg.id].orEmpty(),
+          textContentByPath = textContentByPath,
+          maxTotalChars = OPENROUTER_TEXT_ATTACHMENTS_CHAR_BUDGET,
         )
       if (combinedText.isBlank()) continue
       val role = if (msg.role == MessageEntity.ROLE_USER) "user" else "assistant"
@@ -636,6 +642,7 @@ class StreamingAiClient(
     baseContent: String,
     attachments: List<MessageAttachmentEntity>,
     textContentByPath: Map<String, String>,
+    maxTotalChars: Int,
   ): String {
     val textPairs =
       attachments
@@ -647,6 +654,7 @@ class StreamingAiClient(
     return CodeModeHelper.assembleCombinedTextAttachmentsWithCap(
       baseContent = baseContent,
       textAttachments = textPairs,
+      maxTotalChars = maxTotalChars,
     ).combinedText
   }
 
@@ -807,6 +815,8 @@ class StreamingAiClient(
     private const val TAG = "StreamingAiClient"
     const val STREAM_IDLE_WATCHDOG_MS = 55_000L
     const val STALLED_CONNECTION_MESSAGE = "Connection stalled, please retry."
+    const val GEMINI_TEXT_ATTACHMENTS_CHAR_BUDGET = 600_000
+    const val OPENROUTER_TEXT_ATTACHMENTS_CHAR_BUDGET = 180_000
 
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     private val WHITESPACE_REGEX = Regex("\\s+")

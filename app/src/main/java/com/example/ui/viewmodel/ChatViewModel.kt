@@ -16,6 +16,7 @@ import com.example.data.repository.ChatRepository
 import com.example.data.repository.DeletedConversationBackup
 import com.example.data.repository.ResolvedSkillContext
 import com.example.data.util.AttachmentPrepareResult
+import com.example.data.util.AttachmentProcessor
 import com.example.data.util.AttachmentTypes
 import com.example.data.util.AttachmentUploadStatus
 import com.example.data.util.CodeModeHelper
@@ -50,6 +51,8 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -84,6 +87,7 @@ data class ChatUiState(
   val voiceInputLanguage: String = "system",
   val isCodeMode: Boolean = false,
   val showCodeModeSuggestion: Boolean = false,
+  val isPreparingAttachments: Boolean = false,
 ) {
   val pinnedSkill: SkillEntity?
     get() = pinnedSkillId?.let { id -> enabledSkills.firstOrNull { it.id == id } }
@@ -129,8 +133,10 @@ class ChatViewModel(
   private val _pinnedSkillId = MutableStateFlow<String?>(null)
   private val _isCodeMode = MutableStateFlow(false)
   private val _showCodeModeSuggestion = MutableStateFlow(false)
+  private val _isPreparingAttachments = MutableStateFlow(false)
   private var codeModeSuggestedInSession = false
   private val uploadJobs = mutableMapOf<String, Job>()
+  private val uploadSemaphore = Semaphore(permits = 3)
 
   private val _events = MutableSharedFlow<ChatUiEvent>(extraBufferCapacity = 8)
   val events: SharedFlow<ChatUiEvent> = _events.asSharedFlow()
@@ -249,8 +255,15 @@ class ChatViewModel(
         generationCoordinator.createdSkillBanner,
         _isCodeMode,
         _showCodeModeSuggestion,
-      ) { suggested, createdBanner, codeMode, suggestCodeMode ->
-        ComposerExtras(suggested, createdBanner, codeMode, suggestCodeMode)
+        _isPreparingAttachments,
+      ) { suggested, createdBanner, codeMode, suggestCodeMode, preparingAttachments ->
+        ComposerExtras(
+          suggested,
+          createdBanner,
+          codeMode,
+          suggestCodeMode,
+          preparingAttachments,
+        )
       },
     ) { genTriple, editingId, attachments, pinnedSkillId, extras ->
       ComposerMeta(
@@ -264,6 +277,7 @@ class ChatViewModel(
         createdSkillBanner = extras.createdSkillBanner,
         isCodeMode = extras.isCodeMode,
         showCodeModeSuggestion = extras.showCodeModeSuggestion,
+        isPreparingAttachments = extras.isPreparingAttachments,
       )
     }
 
@@ -358,6 +372,7 @@ class ChatViewModel(
           voiceInputLanguage = engineMeta.prefs.voiceInputLanguage,
           isCodeMode = composer.isCodeMode,
           showCodeModeSuggestion = composer.showCodeModeSuggestion,
+          isPreparingAttachments = composer.isPreparingAttachments,
         )
       }
       .stateIn(
@@ -433,6 +448,11 @@ class ChatViewModel(
           mimeType = att.mimeType,
           localPath = att.localPath,
           sizeBytes = att.sizeBytes,
+          storageUrl = att.storageUrl,
+          uploadStatus = att.uploadStatus ?: AttachmentUploadStatus.NONE,
+          uploadProgress = if (att.storageUrl != null) 1f else 0f,
+          geminiFileUri = att.geminiFileUri,
+          needsCloudUpload = att.sizeBytes > AttachmentProcessor.SUPABASE_OFFLOAD_THRESHOLD_BYTES,
         )
       }
   }
@@ -452,53 +472,58 @@ class ChatViewModel(
         return@launch
       }
 
-      var currentList = _pendingAttachments.value
-      var firstError: String? = null
-      var firstInfo: String? = null
-      for (uri in uris) {
-        when (val result = repository.prepareAttachment(uri, currentList)) {
-          is AttachmentPrepareResult.Success -> {
-            val att = result.attachment
-            currentList = currentList + att
-            _pendingAttachments.value = currentList
-            if (att.needsCloudUpload) {
-              startBackgroundUpload(att)
-            }
-            if (!_isCodeMode.value &&
-              !codeModeSuggestedInSession &&
-              CodeModeHelper.isCodeFileName(att.displayName)
-            ) {
-              codeModeSuggestedInSession = true
-              _showCodeModeSuggestion.value = true
-            }
-          }
-          is AttachmentPrepareResult.ZipExtracted -> {
-            currentList = currentList + result.attachments
-            _pendingAttachments.value = currentList
-            for (att in result.attachments) {
+      _isPreparingAttachments.value = true
+      try {
+        var currentList = _pendingAttachments.value
+        var firstError: String? = null
+        var firstInfo: String? = null
+        for (uri in uris) {
+          when (val result = repository.prepareAttachment(uri, currentList)) {
+            is AttachmentPrepareResult.Success -> {
+              val att = result.attachment
+              currentList = currentList + att
+              _pendingAttachments.value = currentList
               if (att.needsCloudUpload) {
                 startBackgroundUpload(att)
               }
+              if (!_isCodeMode.value &&
+                !codeModeSuggestedInSession &&
+                CodeModeHelper.isCodeFileName(att.displayName)
+              ) {
+                codeModeSuggestedInSession = true
+                _showCodeModeSuggestion.value = true
+              }
             }
-            if (firstInfo == null) {
-              firstInfo = result.summaryMessage
+            is AttachmentPrepareResult.ZipExtracted -> {
+              currentList = currentList + result.attachments
+              _pendingAttachments.value = currentList
+              for (att in result.attachments) {
+                if (att.needsCloudUpload) {
+                  startBackgroundUpload(att)
+                }
+              }
+              if (firstInfo == null) {
+                firstInfo = result.summaryMessage
+              }
+              if (result.isPrimarilyCode && !_isCodeMode.value && !codeModeSuggestedInSession) {
+                codeModeSuggestedInSession = true
+                _showCodeModeSuggestion.value = true
+              }
             }
-            if (result.isPrimarilyCode && !_isCodeMode.value && !codeModeSuggestedInSession) {
-              codeModeSuggestedInSession = true
-              _showCodeModeSuggestion.value = true
-            }
-          }
-          is AttachmentPrepareResult.Failure -> {
-            if (firstError == null) {
-              firstError = result.userMessage
+            is AttachmentPrepareResult.Failure -> {
+              if (firstError == null) {
+                firstError = result.userMessage
+              }
             }
           }
         }
-      }
-      if (firstError != null) {
-        _events.tryEmit(ChatUiEvent.ShowMessage(firstError!!))
-      } else if (firstInfo != null) {
-        _events.tryEmit(ChatUiEvent.ShowMessage(firstInfo!!))
+        if (firstError != null) {
+          _events.tryEmit(ChatUiEvent.ShowMessage(firstError))
+        } else if (firstInfo != null) {
+          _events.tryEmit(ChatUiEvent.ShowMessage(firstInfo))
+        }
+      } finally {
+        _isPreparingAttachments.value = false
       }
     }
   }
@@ -524,37 +549,42 @@ class ChatViewModel(
     uploadJobs[attachment.id]?.cancel()
     uploadJobs[attachment.id] =
       viewModelScope.launch(Dispatchers.IO) {
-        val result =
-          repository.uploadAttachmentToSupabase(attachment) { fraction ->
-            updatePendingAttachment(attachment.id) {
-              it.copy(
-                uploadStatus = AttachmentUploadStatus.UPLOADING,
-                uploadProgress = fraction,
-                uploadError = null,
-              )
+        try {
+          val result =
+            uploadSemaphore.withPermit {
+              repository.uploadAttachmentToSupabase(attachment) { fraction ->
+                updatePendingAttachment(attachment.id) {
+                  it.copy(
+                    uploadStatus = AttachmentUploadStatus.UPLOADING,
+                    uploadProgress = fraction,
+                    uploadError = null,
+                  )
+                }
+              }
             }
-          }
-        result
-          .onSuccess { url ->
-            updatePendingAttachment(attachment.id) {
-              it.copy(
-                storageUrl = url,
-                uploadStatus = AttachmentUploadStatus.UPLOADED,
-                uploadProgress = 1f,
-                uploadError = null,
-              )
+          result
+            .onSuccess { url ->
+              updatePendingAttachment(attachment.id) {
+                it.copy(
+                  storageUrl = url,
+                  uploadStatus = AttachmentUploadStatus.UPLOADED,
+                  uploadProgress = 1f,
+                  uploadError = null,
+                )
+              }
             }
-          }
-          .onFailure { err ->
-            updatePendingAttachment(attachment.id) {
-              it.copy(
-                uploadStatus = AttachmentUploadStatus.FAILED,
-                uploadProgress = 0f,
-                uploadError = err.message ?: "Upload failed",
-              )
+            .onFailure { err ->
+              updatePendingAttachment(attachment.id) {
+                it.copy(
+                  uploadStatus = AttachmentUploadStatus.FAILED,
+                  uploadProgress = 0f,
+                  uploadError = err.message ?: "Upload failed",
+                )
+              }
             }
-          }
-        uploadJobs.remove(attachment.id)
+        } finally {
+          uploadJobs.remove(attachment.id)
+        }
       }
   }
 
@@ -950,6 +980,7 @@ class ChatViewModel(
     val createdSkillBanner: CreatedSkillBannerState?,
     val isCodeMode: Boolean,
     val showCodeModeSuggestion: Boolean,
+    val isPreparingAttachments: Boolean,
   )
 
   private data class ComposerMeta(
@@ -963,6 +994,7 @@ class ChatViewModel(
     val createdSkillBanner: CreatedSkillBannerState?,
     val isCodeMode: Boolean,
     val showCodeModeSuggestion: Boolean,
+    val isPreparingAttachments: Boolean,
   )
 
   private data class EngineMeta(

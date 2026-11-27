@@ -718,6 +718,8 @@ class ChatRepository(
       var prepError: String? = null
       withContext(Dispatchers.IO) {
         if (allAttachments.isNotEmpty()) {
+          var totalLoadedTextChars = 0L
+          val maxMemoryTextChars = 3_000_000L
           for (att in allAttachments) {
             when (att.type) {
               AttachmentTypes.IMAGE,
@@ -762,25 +764,84 @@ class ChatRepository(
                     }
                   }
 
-                  if (!binaryBase64ByPath.containsKey(att.localPath)) {
-                    val b64 = AttachmentProcessor.readFileAsBase64(appContext, att.localPath)
-                    if (!b64.isNullOrBlank()) {
-                      totalBase64Bytes += b64.length
-                      if (totalBase64Bytes > AttachmentProcessor.MAX_REQUEST_BASE64_BYTES) {
+                  if (!binaryBase64ByPath.containsKey(att.localPath) &&
+                    !geminiFileUriByPath.containsKey(att.localPath)
+                  ) {
+                    val estimatedB64Len = ((att.sizeBytes + 2L) / 3L) * 4L
+                    if (totalBase64Bytes + estimatedB64Len > AttachmentProcessor.MAX_REQUEST_BASE64_BYTES &&
+                      geminiFilesUploader != null
+                    ) {
+                      val uploadResult =
+                        geminiFilesUploader.uploadFile(
+                          apiKey = apiKey,
+                          localPath = att.localPath,
+                          displayName = att.displayName,
+                          mimeType = att.mimeType,
+                        )
+                      val uploadedUri = uploadResult.getOrElse { err ->
                         prepError =
-                          "Combined inline attachments in this conversation exceed the 15 MB request payload limit."
+                          err.message
+                            ?: "Could not upload \"${att.displayName}\" to Gemini Files API."
                         return@withContext
                       }
-                      binaryBase64ByPath[att.localPath] = b64
+                      geminiFileUriByPath[att.localPath] = uploadedUri
+                      runCatching {
+                        chatDao.updateAttachmentGeminiFileUri(
+                          attachmentId = att.id,
+                          geminiFileUri = uploadedUri,
+                          uploadedAt = System.currentTimeMillis(),
+                        )
+                      }
+                    } else {
+                      val b64 = AttachmentProcessor.readFileAsBase64(appContext, att.localPath)
+                      if (!b64.isNullOrBlank()) {
+                        if (totalBase64Bytes + b64.length > AttachmentProcessor.MAX_REQUEST_BASE64_BYTES) {
+                          if (geminiFilesUploader != null) {
+                            val uploadResult =
+                              geminiFilesUploader.uploadFile(
+                                apiKey = apiKey,
+                                localPath = att.localPath,
+                                displayName = att.displayName,
+                                mimeType = att.mimeType,
+                              )
+                            val uploadedUri = uploadResult.getOrElse { err ->
+                              prepError =
+                                err.message
+                                  ?: "Could not upload \"${att.displayName}\" to Gemini Files API."
+                              return@withContext
+                            }
+                            geminiFileUriByPath[att.localPath] = uploadedUri
+                            runCatching {
+                              chatDao.updateAttachmentGeminiFileUri(
+                                attachmentId = att.id,
+                                geminiFileUri = uploadedUri,
+                                uploadedAt = System.currentTimeMillis(),
+                              )
+                            }
+                          } else {
+                            prepError =
+                              "Combined inline attachments in this conversation exceed the 15 MB request payload limit."
+                            return@withContext
+                          }
+                        } else {
+                          totalBase64Bytes += b64.length
+                          binaryBase64ByPath[att.localPath] = b64
+                        }
+                      }
                     }
                   }
                 }
               }
               AttachmentTypes.TEXT -> {
                 if (!textContentByPath.containsKey(att.localPath)) {
-                  val content = AttachmentProcessor.readTextAttachmentContent(att.localPath)
-                  if (content != null) {
-                    textContentByPath[att.localPath] = content
+                  if (totalLoadedTextChars < maxMemoryTextChars) {
+                    val content = AttachmentProcessor.readTextAttachmentContent(att.localPath)
+                    if (content != null) {
+                      totalLoadedTextChars += content.length
+                      textContentByPath[att.localPath] = content
+                    }
+                  } else {
+                    textContentByPath[att.localPath] = "[Content omitted due to device memory budget]"
                   }
                 }
               }

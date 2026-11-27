@@ -2,9 +2,10 @@
 -- Run this script in your Supabase Dashboard -> SQL Editor.
 -- Prerequisite: Enable "Anonymous Sign-Ins" under Authentication -> Providers.
 
--- 1. Create the private storage bucket for large chat attachments (100 MB per-object cap).
+-- 1. Create the private storage bucket for large chat attachments (500 MB per-object cap;
+--    note that Supabase free-tier projects cap standard uploads at 50 MB).
 INSERT INTO storage.buckets (id, name, public, file_size_limit)
-VALUES ('chat-attachments', 'chat-attachments', false, 104857600)
+VALUES ('chat-attachments', 'chat-attachments', false, 524288000)
 ON CONFLICT (id) DO UPDATE
 SET public = EXCLUDED.public,
     file_size_limit = EXCLUDED.file_size_limit;

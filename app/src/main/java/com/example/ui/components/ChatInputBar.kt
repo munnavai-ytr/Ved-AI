@@ -132,6 +132,7 @@ fun ChatInputBar(
   showCodeModeSuggestion: Boolean = false,
   onAcceptCodeModeSuggestion: () -> Unit = {},
   onDismissCodeModeSuggestion: () -> Unit = {},
+  isPreparingAttachments: Boolean = false,
   modifier: Modifier = Modifier,
 ) {
   val haptic = LocalHapticFeedback.current
@@ -227,6 +228,10 @@ fun ChatInputBar(
 
           AnimatedVisibility(visible = isListening) {
             ListeningStatusBanner(onStopListening = onVoiceInputClick)
+          }
+
+          AnimatedVisibility(visible = isPreparingAttachments) {
+            PreparingAttachmentsBanner()
           }
 
           AnimatedVisibility(visible = pendingAttachments.isNotEmpty()) {
@@ -587,6 +592,29 @@ private fun CodeModeActiveBanner() {
       )
     }
     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+  }
+}
+
+@Composable
+private fun PreparingAttachmentsBanner() {
+  Column(modifier = Modifier.fillMaxWidth().testTag("preparing_attachments_indicator")) {
+    Row(
+      modifier =
+        Modifier.fillMaxWidth()
+          .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+          .padding(horizontal = 14.dp, vertical = 6.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Text(
+        text = stringResource(R.string.chat_preparing_attachments),
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.primary,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+    }
+    LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(2.dp))
   }
 }
 

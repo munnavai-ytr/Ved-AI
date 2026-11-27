@@ -1262,7 +1262,7 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `attachment processor handles audio and video enforces 100MB cloud cap and serializes gemini inlineData and fileData`() =
+  fun `attachment processor handles audio and video enforces 500MB cloud cap and serializes gemini inlineData and fileData`() =
     runTest {
       val context = ApplicationProvider.getApplicationContext<Context>()
       assertTrue(AttachmentProcessor.isAudioFile("audio/mpeg", ""))
@@ -1310,7 +1310,7 @@ class ExampleRobolectricTest {
         assertTrue(hugeVideoResult is AttachmentPrepareResult.Failure)
         val failure = hugeVideoResult as AttachmentPrepareResult.Failure
         assertEquals(AttachmentFailureReason.PAYLOAD_BUDGET_EXCEEDED, failure.reason)
-        assertTrue(failure.userMessage.contains("100 MB"))
+        assertTrue(failure.userMessage.contains("500 MB"))
 
         val client = StreamingAiClient(OkHttpClient())
         val msg =
@@ -2959,5 +2959,92 @@ class ExampleRobolectricTest {
     composeTestRule.onNodeWithTag("retry_attachment_att-fail").assertIsDisplayed()
     composeTestRule.onNodeWithTag("code_mode_toggle").performClick()
     assertTrue(codeModeToggled)
+  }
+
+  @Test
+  fun `attachment processor extracts large 140-file typescript zip ignores node_modules and git and prioritizes source over lockfiles`() =
+    runTest {
+      val context = ApplicationProvider.getApplicationContext<Context>()
+      val tempDir = File(context.cacheDir, "large_zip_test").apply { mkdirs() }
+      val largeRepoZip = File(tempDir, "motify-ts-Save--main.zip")
+      ZipOutputStream(FileOutputStream(largeRepoZip)).use { zos ->
+        zos.putNextEntry(ZipEntry("motify-ts-Save--main/package.json"))
+        zos.write("{\"name\":\"motify-ts\"}".toByteArray())
+        zos.closeEntry()
+
+        zos.putNextEntry(ZipEntry("motify-ts-Save--main/package-lock.json"))
+        zos.write("{\"lockfileVersion\":3}".toByteArray())
+        zos.closeEntry()
+
+        for (i in 1..140) {
+          zos.putNextEntry(ZipEntry("motify-ts-Save--main/src/module_$i.ts"))
+          zos.write("export const value$i: number = $i;\n".toByteArray())
+          zos.closeEntry()
+        }
+
+        zos.putNextEntry(ZipEntry("motify-ts-Save--main/node_modules/pkg/index.js"))
+        zos.write("module.exports = {};".toByteArray())
+        zos.closeEntry()
+
+        zos.putNextEntry(ZipEntry("motify-ts-Save--main/.git/HEAD"))
+        zos.write("ref: refs/heads/main".toByteArray())
+        zos.closeEntry()
+
+        zos.putNextEntry(ZipEntry("motify-ts-Save--main/dist/bundle.js"))
+        zos.write("console.log('dist');".toByteArray())
+        zos.closeEntry()
+      }
+
+      try {
+        val result = AttachmentProcessor.prepareAttachment(context, Uri.fromFile(largeRepoZip))
+        assertTrue(result is AttachmentPrepareResult.ZipExtracted)
+        val extracted = result as AttachmentPrepareResult.ZipExtracted
+        // 140 .ts files + package.json + package-lock.json = 142 (node_modules/.git/dist filtered out)
+        assertEquals(142, extracted.attachments.size)
+        assertTrue(extracted.isPrimarilyCode)
+        assertTrue(extracted.attachments.none { it.displayName.contains("node_modules") })
+        assertTrue(extracted.attachments.none { it.displayName.contains(".git/") })
+        assertTrue(extracted.attachments.none { it.displayName.contains("/dist/") })
+        assertTrue(extracted.attachments.any { it.displayName == "motify-ts-Save--main/src/module_140.ts" })
+      } finally {
+        tempDir.deleteRecursively()
+      }
+
+      val prioritized =
+        CodeModeHelper.assembleCombinedTextAttachmentsWithCap(
+          baseContent = "Analyze this TypeScript repo",
+          textAttachments =
+            listOf(
+              "package-lock.json" to "x".repeat(400),
+              "dist/vendor.min.js" to "y".repeat(400),
+              "package.json" to "{\"name\":\"motify-ts\"}",
+              "src/index.ts" to "export const ok = true;",
+            ),
+          maxTotalChars = 350,
+        )
+      assertTrue(prioritized.includedNames.contains("package.json"))
+      assertTrue(prioritized.includedNames.contains("src/index.ts"))
+      assertTrue(prioritized.excludedNames.contains("package-lock.json"))
+      assertTrue(prioritized.excludedNames.contains("dist/vendor.min.js"))
+    }
+
+  @Test
+  fun `chat input bar displays preparing attachments indicator when active`() {
+    composeTestRule.setContent {
+      VedTheme(themeMode = ThemeMode.LIGHT) {
+        ChatInputBar(
+          text = "",
+          onTextChange = {},
+          isGenerating = false,
+          onSend = {},
+          onStop = {},
+          isPreparingAttachments = true,
+        )
+      }
+    }
+
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("preparing_attachments_indicator").assertIsDisplayed()
+    composeTestRule.onNodeWithText("Preparing attachments…").assertIsDisplayed()
   }
 }

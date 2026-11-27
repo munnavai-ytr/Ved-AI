@@ -15,6 +15,7 @@ import io.github.jan.supabase.storage.uploadAsFlow
 import io.ktor.http.ContentType
 import java.io.File
 import kotlin.time.Duration.Companion.days
+import kotlin.time.Duration.Companion.minutes
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
@@ -74,6 +75,7 @@ open class SupabaseStorageManager(
           supabaseUrl = SupabaseConfig.supabaseUrl,
           supabaseKey = SupabaseConfig.supabaseAnonKey,
         ) {
+          requestTimeout = 5.minutes
           install(Auth)
           install(Storage)
           install(Postgrest)

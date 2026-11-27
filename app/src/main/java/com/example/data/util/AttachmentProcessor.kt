@@ -106,22 +106,52 @@ object AttachmentProcessor {
   const val MAX_COMBINED_BINARY_BYTES = (MAX_REQUEST_BASE64_BYTES * 3L) / 4L
   const val GEMINI_FILES_API_THRESHOLD_BYTES = 4L * 1024L * 1024L
   const val SUPABASE_OFFLOAD_THRESHOLD_BYTES = MAX_REQUEST_BASE64_BYTES
-  const val MAX_CLOUD_SINGLE_FILE_BYTES = 100L * 1024L * 1024L
+  const val MAX_CLOUD_SINGLE_FILE_BYTES = 500L * 1024L * 1024L
   const val MAX_SINGLE_VIDEO_BYTES = MAX_CLOUD_SINGLE_FILE_BYTES
-  const val MAX_TEXT_CHARS = 100_000
-  const val MAX_ZIP_ENTRIES = 100
-  const val MAX_ZIP_EXTRACTED_BYTES = 50L * 1024L * 1024L
-  private const val MAX_RAW_TEXT_READ_BYTES = 512L * 1024L
+  const val MAX_TEXT_CHARS = 400_000
+  const val MAX_ZIP_SINGLE_ENTRY_BYTES = 256L * 1024L * 1024L
+  const val MAX_ZIP_EXTRACTED_BYTES = 2L * 1024L * 1024L * 1024L
+  private const val MAX_RAW_TEXT_READ_BYTES = 4L * 1024L * 1024L
 
   private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "bmp")
   private val AUDIO_EXTENSIONS = setOf("mp3", "wav", "m4a", "aac", "ogg", "flac", "opus")
   private val VIDEO_EXTENSIONS = setOf("mp4", "mov", "webm", "mkv", "3gp", "avi")
   private val UNSUPPORTED_ARCHIVE_EXTENSIONS = setOf("rar", "7z", "tar", "gz", "tgz", "bz2", "xz")
+  private val IGNORED_ZIP_DIRS =
+    setOf(
+      "__macosx",
+      ".git",
+      ".svn",
+      ".hg",
+      "node_modules",
+      ".pnpm-store",
+      "bower_components",
+      ".next",
+      ".nuxt",
+      ".output",
+      ".svelte-kit",
+      ".turbo",
+      ".parcel-cache",
+      ".vite",
+      ".gradle",
+      ".idea",
+      "pods",
+      "__pycache__",
+      ".pytest_cache",
+      ".mypy_cache",
+      ".venv",
+      "venv",
+      "dist",
+      "build",
+      "target",
+      "coverage",
+    )
   private val TEXT_EXTENSIONS =
     setOf(
       "txt",
       "md",
       "markdown",
+      "mdx",
       "json",
       "csv",
       "tsv",
@@ -131,13 +161,23 @@ object AttachmentProcessor {
       "py",
       "js",
       "jsx",
+      "mjs",
+      "cjs",
       "ts",
       "tsx",
+      "mts",
+      "cts",
+      "vue",
+      "svelte",
+      "astro",
       "xml",
       "html",
       "htm",
+      "svg",
       "css",
       "scss",
+      "sass",
+      "less",
       "yaml",
       "yml",
       "toml",
@@ -146,6 +186,10 @@ object AttachmentProcessor {
       "sh",
       "bash",
       "sql",
+      "prisma",
+      "graphql",
+      "gql",
+      "proto",
       "c",
       "cc",
       "cpp",
@@ -161,6 +205,10 @@ object AttachmentProcessor {
       "log",
       "env",
       "dart",
+      "gitignore",
+      "npmrc",
+      "nvmrc",
+      "editorconfig",
     )
 
   /**
@@ -264,8 +312,7 @@ object AttachmentProcessor {
           )
 
       val preparedEntries = ArrayList<PendingAttachment>()
-      var currentRunningList = existingAttachments.toMutableList()
-      var entryCount = 0
+      val currentRunningList = existingAttachments.toMutableList()
       var totalExtractedBytes = 0L
       var skippedCount = 0
 
@@ -276,17 +323,10 @@ object AttachmentProcessor {
             if (!entry.isDirectory) {
               val rawEntryName = entry.name
               if (shouldIgnoreZipEntry(rawEntryName)) {
+                skippedCount++
                 zip.closeEntry()
                 entry = zip.nextEntry
                 continue
-              }
-
-              entryCount++
-              if (entryCount > MAX_ZIP_ENTRIES) {
-                return AttachmentPrepareResult.Failure(
-                  AttachmentFailureReason.PAYLOAD_BUDGET_EXCEEDED,
-                  "\"$archiveName\" contains more than $MAX_ZIP_ENTRIES files and cannot be extracted safely.",
-                )
               }
 
               // Zip-Slip path traversal guard using canonical path verification
@@ -299,20 +339,29 @@ object AttachmentProcessor {
               }
 
               normalizedTarget.parentFile?.mkdirs()
+              var entryBytes = 0L
+              var entrySkippedForSize = false
               FileOutputStream(normalizedTarget).use { out ->
                 val buf = ByteArray(16 * 1024)
                 while (true) {
                   val read = zip.read(buf)
                   if (read <= 0) break
+                  entryBytes += read
                   totalExtractedBytes += read
-                  if (totalExtractedBytes > MAX_ZIP_EXTRACTED_BYTES) {
-                    return AttachmentPrepareResult.Failure(
-                      AttachmentFailureReason.PAYLOAD_BUDGET_EXCEEDED,
-                      "\"$archiveName\" expands beyond the 50 MB safe extraction limit.",
-                    )
+                  if (entryBytes > MAX_ZIP_SINGLE_ENTRY_BYTES || totalExtractedBytes > MAX_ZIP_EXTRACTED_BYTES) {
+                    entrySkippedForSize = true
+                    break
                   }
                   out.write(buf, 0, read)
                 }
+              }
+
+              if (entrySkippedForSize) {
+                normalizedTarget.delete()
+                skippedCount++
+                zip.closeEntry()
+                entry = zip.nextEntry
+                continue
               }
 
               // Skip nested archives inside ZIPs cleanly while keeping supported files
@@ -337,6 +386,8 @@ object AttachmentProcessor {
                   else -> skippedCount++
                 }
               }
+              // Delete temporary extracted copy immediately so peak disk stays 1x
+              normalizedTarget.delete()
             }
             zip.closeEntry()
             entry = zip.nextEntry
@@ -405,11 +456,13 @@ object AttachmentProcessor {
 
   private fun shouldIgnoreZipEntry(rawName: String): Boolean {
     val normalized = rawName.replace('\\', '/')
-    val base = normalized.substringAfterLast('/')
-    return normalized.startsWith("__MACOSX/") ||
-      normalized.contains("/__MACOSX/") ||
-      base == ".DS_Store" ||
-      base.startsWith("._")
+    val segments = normalized.split('/').filter { it.isNotEmpty() }
+    if (segments.isEmpty()) return true
+    if (segments.dropLast(1).any { it.lowercase() in IGNORED_ZIP_DIRS }) {
+      return true
+    }
+    val base = segments.last()
+    return base == ".DS_Store" || base.startsWith("._")
   }
 
   private fun prepareImageAttachment(
@@ -564,7 +617,7 @@ object AttachmentProcessor {
       if (reportedSize != null && reportedSize > MAX_CLOUD_SINGLE_FILE_BYTES) {
         return AttachmentPrepareResult.Failure(
           AttachmentFailureReason.PAYLOAD_BUDGET_EXCEEDED,
-          "\"$displayName\" exceeds the 100 MB maximum file size.",
+          "\"$displayName\" exceeds the 500 MB maximum file size.",
         )
       }
 
@@ -589,7 +642,7 @@ object AttachmentProcessor {
               outFile.delete()
               return AttachmentPrepareResult.Failure(
                 AttachmentFailureReason.PAYLOAD_BUDGET_EXCEEDED,
-                "\"$displayName\" exceeds the 100 MB maximum file size.",
+                "\"$displayName\" exceeds the 500 MB maximum file size.",
               )
             }
             dst.write(buffer, 0, read)
@@ -904,5 +957,6 @@ object AttachmentProcessor {
       mimeType.equals("application/json", ignoreCase = true) ||
       mimeType.equals("application/xml", ignoreCase = true) ||
       mimeType.equals("application/javascript", ignoreCase = true) ||
+      mimeType.equals("application/typescript", ignoreCase = true) ||
       ext in TEXT_EXTENSIONS
 }

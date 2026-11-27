@@ -25,18 +25,32 @@ object CodeModeHelper {
       "py",
       "js",
       "jsx",
+      "mjs",
+      "cjs",
       "ts",
       "tsx",
+      "mts",
+      "cts",
+      "vue",
+      "svelte",
+      "astro",
       "xml",
       "html",
       "htm",
+      "svg",
       "css",
       "scss",
+      "sass",
+      "less",
       "json",
       "yaml",
       "yml",
       "toml",
       "sql",
+      "prisma",
+      "graphql",
+      "gql",
+      "proto",
       "sh",
       "bash",
       "c",
@@ -105,13 +119,15 @@ object CodeModeHelper {
       "kotlin", "kt", "kts" -> "Untitled.kt"
       "java" -> "Main.java"
       "python", "py" -> "script.py"
-      "javascript", "js" -> "index.js"
+      "javascript", "js", "mjs", "cjs" -> "index.js"
       "jsx" -> "Component.jsx"
-      "typescript", "ts" -> "index.ts"
+      "typescript", "ts", "mts", "cts" -> "index.ts"
       "tsx" -> "Component.tsx"
+      "vue" -> "Component.vue"
+      "svelte" -> "Component.svelte"
       "xml" -> "layout.xml"
       "html", "htm" -> "index.html"
-      "css", "scss" -> "styles.css"
+      "css", "scss", "sass", "less" -> "styles.css"
       "json" -> "data.json"
       "yaml", "yml" -> "config.yaml"
       "sql" -> "query.sql"
@@ -133,15 +149,29 @@ object CodeModeHelper {
     val excludedNames: List<String>,
   )
 
+  private fun attachmentPromptPriority(displayName: String): Int {
+    val lower = displayName.lowercase()
+    val base = lower.substringAfterLast('/')
+    return when {
+      base in LOW_PRIORITY_LOCK_OR_BUNDLE_NAMES ||
+        lower.endsWith(".min.js") ||
+        lower.endsWith(".min.css") ||
+        lower.endsWith(".map") -> 3
+      base in TOP_PRIORITY_PROJECT_FILES -> 0
+      isCodeFileName(displayName) -> 1
+      else -> 2
+    }
+  }
+
   /**
-   * Formats text/code attachments into the prompt while respecting [maxTotalChars]. When files
-   * exceed the character budget, appends an explicit manifest listing included and omitted file
-   * names so neither the model nor the user experiences silent truncation.
+   * Formats text/code attachments into the prompt while respecting [maxTotalChars]. Prioritizes
+   * project manifests and source files ahead of lockfiles or minified bundles, and appends an
+   * explicit manifest listing included vs omitted files when the character budget is reached.
    */
   fun assembleCombinedTextAttachmentsWithCap(
     baseContent: String,
     textAttachments: List<Pair<String, String>>,
-    maxTotalChars: Int = 180_000,
+    maxTotalChars: Int = 600_000,
   ): CombinedTextResult {
     if (textAttachments.isEmpty()) {
       return CombinedTextResult(
@@ -151,15 +181,22 @@ object CodeModeHelper {
       )
     }
 
+    // Stable sort by priority tier preserves caller ordering within each tier.
+    val ordered =
+      textAttachments
+        .withIndex()
+        .sortedWith(compareBy({ attachmentPromptPriority(it.value.first) }, { it.index }))
+        .map { it.value }
+
     val sb = StringBuilder()
     if (baseContent.isNotBlank()) {
       sb.append(baseContent.trimEnd())
     }
 
-    val included = ArrayList<String>(textAttachments.size)
+    val included = ArrayList<String>(ordered.size)
     val excluded = ArrayList<String>()
 
-    for ((displayName, content) in textAttachments) {
+    for ((displayName, content) in ordered) {
       val formatted = AttachmentProcessor.formatTextAttachmentForPrompt(displayName, content)
       val separatorLen = if (sb.isNotEmpty()) 2 else 0
       if (included.isEmpty() || sb.length + separatorLen + formatted.length <= maxTotalChars) {
@@ -196,4 +233,36 @@ object CodeModeHelper {
       excludedNames = excluded,
     )
   }
+
+  private val TOP_PRIORITY_PROJECT_FILES =
+    setOf(
+      "package.json",
+      "tsconfig.json",
+      "next.config.js",
+      "next.config.mjs",
+      "next.config.ts",
+      "vite.config.ts",
+      "vite.config.js",
+      "build.gradle",
+      "build.gradle.kts",
+      "settings.gradle",
+      "settings.gradle.kts",
+      "pyproject.toml",
+      "cargo.toml",
+      "pubspec.yaml",
+      "readme.md",
+    )
+
+  private val LOW_PRIORITY_LOCK_OR_BUNDLE_NAMES =
+    setOf(
+      "package-lock.json",
+      "yarn.lock",
+      "pnpm-lock.yaml",
+      "bun.lockb",
+      "cargo.lock",
+      "poetry.lock",
+      "composer.lock",
+      "gemfile.lock",
+      "podfile.lock",
+    )
 }

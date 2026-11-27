@@ -75,6 +75,7 @@
     <string name="chat_attachment_cloud_uploading">Uploading %1$d%%</string>
     <string name="chat_attachment_cloud_uploaded">Backed up</string>
     <string name="chat_attachment_cloud_failed">Tap to retry</string>
+    <string name="chat_preparing_attachments">Preparing attachments…</string>
     <string name="cd_retry_upload">Retry upload for %1$s</string>
     <string name="cd_export_code">Export code to file</string>
     <string name="cd_code_mode">Toggle Code Mode</string>
