@@ -22,6 +22,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -70,6 +71,8 @@ data class GenerationRequest(
   val shouldAutoTitle: Boolean,
   val firstUserPrompt: String,
   val includeSuggestedReplies: Boolean = true,
+  val codeModeInstruction: String = "",
+  val prepMs: Long = 0L,
 )
 
 private sealed interface ThrottledStreamEvent {
@@ -111,6 +114,9 @@ class AiGenerationCoordinator(
 
   private val _thinkingStatus = MutableStateFlow<String?>(null)
   val thinkingStatus: StateFlow<String?> = _thinkingStatus.asStateFlow()
+
+  private val _isTakingLongerThanUsual = MutableStateFlow(false)
+  val isTakingLongerThanUsual: StateFlow<Boolean> = _isTakingLongerThanUsual.asStateFlow()
 
   private val _suggestedReplies = MutableStateFlow(SuggestedRepliesState())
   val suggestedReplies: StateFlow<SuggestedRepliesState> = _suggestedReplies.asStateFlow()
@@ -164,6 +170,7 @@ class AiGenerationCoordinator(
     latestPartialText = ""
     _streamingText.value = ""
     _thinkingStatus.value = null
+    _isTakingLongerThanUsual.value = false
     _generationMeta.value =
       GenerationMetaState(
         isGenerating = true,
@@ -222,45 +229,57 @@ class AiGenerationCoordinator(
           val thinkingBuffer = StringBuilder(256)
           var lastThinkingEmitTimeMs = 0L
           var hasAnswerStarted = false
+          val slowNoticeJob =
+            launch {
+              delay(SLOW_NOTICE_THRESHOLD_MS)
+              if (!hasAnswerStarted) {
+                _isTakingLongerThanUsual.value = true
+              }
+            }
           val isSkillCreatorActive =
             req.activeSkillId == SkillEntity.SYSTEM_SKILL_CREATOR_ID ||
               req.activeSkillName == SkillCreatorHelper.SYSTEM_SKILL_CREATOR_NAME
 
-          repository
-            .streamResponse(
-              provider = req.provider,
-              modelId = req.modelId,
-              apiKey = apiKey,
-              history = req.history,
-              systemPrompt = req.systemPrompt,
-              memoryContext = req.memoryContext,
-              skillsIndexBlock = req.skillsIndexBlock,
-              activeSkillBlock = req.activeSkillBlock,
-              attachmentsByMessageId = req.attachmentsByMessageId,
-            )
-            .transform { chunk ->
-              when (chunk) {
-                is StreamChunk.Thinking -> {
-                  if (!hasAnswerStarted) {
-                    thinkingBuffer.append(chunk.text)
-                    val now = System.currentTimeMillis()
-                    if (
-                      lastThinkingEmitTimeMs == 0L ||
-                        now - lastThinkingEmitTimeMs >= STREAM_EMIT_INTERVAL_MS
-                    ) {
-                      val status = ThinkingStatusFormatter.formatStatus(thinkingBuffer.toString())
-                      if (status != null) {
-                        lastThinkingEmitTimeMs = now
-                        emit(ThrottledStreamEvent.Thinking(status))
+          try {
+            repository
+              .streamResponse(
+                provider = req.provider,
+                modelId = req.modelId,
+                apiKey = apiKey,
+                history = req.history,
+                systemPrompt = req.systemPrompt,
+                memoryContext = req.memoryContext,
+                skillsIndexBlock = req.skillsIndexBlock,
+                activeSkillBlock = req.activeSkillBlock,
+                attachmentsByMessageId = req.attachmentsByMessageId,
+                codeModeInstruction = req.codeModeInstruction,
+                prepMs = req.prepMs,
+              )
+              .transform { chunk ->
+                when (chunk) {
+                  is StreamChunk.Thinking -> {
+                    if (!hasAnswerStarted) {
+                      thinkingBuffer.append(chunk.text)
+                      val now = System.currentTimeMillis()
+                      if (
+                        lastThinkingEmitTimeMs == 0L ||
+                          now - lastThinkingEmitTimeMs >= STREAM_EMIT_INTERVAL_MS
+                      ) {
+                        val status = ThinkingStatusFormatter.formatStatus(thinkingBuffer.toString())
+                        if (status != null) {
+                          lastThinkingEmitTimeMs = now
+                          emit(ThrottledStreamEvent.Thinking(status))
+                        }
                       }
                     }
                   }
-                }
-                is StreamChunk.Delta -> {
-                  if (!hasAnswerStarted && chunk.text.isNotEmpty()) {
-                    hasAnswerStarted = true
-                    emit(ThrottledStreamEvent.Thinking(null))
-                  }
+                  is StreamChunk.Delta -> {
+                    if (!hasAnswerStarted && chunk.text.isNotEmpty()) {
+                      hasAnswerStarted = true
+                      slowNoticeJob.cancel()
+                      _isTakingLongerThanUsual.value = false
+                      emit(ThrottledStreamEvent.Thinking(null))
+                    }
                   buffer.append(chunk.text)
                   val now = System.currentTimeMillis()
                   if (now - lastEmitTimeMs >= STREAM_EMIT_INTERVAL_MS) {
@@ -468,6 +487,9 @@ class AiGenerationCoordinator(
                 }
               }
             }
+          } finally {
+            slowNoticeJob.cancel()
+          }
         } catch (ce: CancellationException) {
           throw ce
         } catch (e: Exception) {
@@ -484,6 +506,7 @@ class AiGenerationCoordinator(
           latestPartialText = ""
           _streamingText.value = ""
           _thinkingStatus.value = null
+          _isTakingLongerThanUsual.value = false
           _generationMeta.value = GenerationMetaState()
 
           val latestTitle =
@@ -531,6 +554,7 @@ class AiGenerationCoordinator(
     latestPartialText = ""
     _streamingText.value = ""
     _thinkingStatus.value = null
+    _isTakingLongerThanUsual.value = false
     _generationMeta.value = GenerationMetaState()
 
     if (savePartial && placeholderId != null && convId != null) {
@@ -601,6 +625,7 @@ class AiGenerationCoordinator(
   private companion object {
     const val TAG = "AiGenerationCoordinator"
     const val STREAM_EMIT_INTERVAL_MS = 32L
+    const val SLOW_NOTICE_THRESHOLD_MS = 25_000L
     const val SKILL_CREATION_FALLBACK_ERROR =
       "Couldn't save the skill automatically, you can still create it manually in Settings → Skills"
   }

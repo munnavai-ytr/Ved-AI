@@ -25,6 +25,7 @@ import kotlinx.serialization.Serializable
   indices = [
     Index(value = ["folderId"]),
     Index(value = ["isPinned", "updatedAt"]),
+    Index(value = ["title"]),
   ],
 )
 data class ConversationEntity(

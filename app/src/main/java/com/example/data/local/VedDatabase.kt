@@ -32,7 +32,7 @@ import com.example.data.util.SkillCreatorHelper
     SkillEntity::class,
     SkillFileEntity::class,
   ],
-  version = 5,
+  version = 6,
   exportSchema = false,
 )
 abstract class VedDatabase : RoomDatabase() {
@@ -193,6 +193,28 @@ abstract class VedDatabase : RoomDatabase() {
         }
       }
 
+    /**
+     * Combined schema migration for large-file cloud upload metadata (`storageUrl`,
+     * `uploadStatus`, `geminiFileUri`, `geminiFileUploadedAt`) and Room query indices on
+     * `memories.content`, `skills(isEnabled, updatedAt)`, `skills.name`, and
+     * `conversations.title`.
+     */
+    val MIGRATION_5_6: Migration =
+      object : Migration(5, 6) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+          db.execSQL("ALTER TABLE `message_attachments` ADD COLUMN `storageUrl` TEXT")
+          db.execSQL("ALTER TABLE `message_attachments` ADD COLUMN `uploadStatus` TEXT")
+          db.execSQL("ALTER TABLE `message_attachments` ADD COLUMN `geminiFileUri` TEXT")
+          db.execSQL("ALTER TABLE `message_attachments` ADD COLUMN `geminiFileUploadedAt` INTEGER")
+          db.execSQL("CREATE INDEX IF NOT EXISTS `index_memories_content` ON `memories` (`content`)")
+          db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_skills_isEnabled_updatedAt` ON `skills` (`isEnabled`, `updatedAt`)"
+          )
+          db.execSQL("CREATE INDEX IF NOT EXISTS `index_skills_name` ON `skills` (`name`)")
+          db.execSQL("CREATE INDEX IF NOT EXISTS `index_conversations_title` ON `conversations` (`title`)")
+        }
+      }
+
     val SEED_SYSTEM_SKILLS_CALLBACK: RoomDatabase.Callback =
       object : RoomDatabase.Callback() {
         override fun onCreate(db: SupportSQLiteDatabase) {
@@ -228,7 +250,13 @@ abstract class VedDatabase : RoomDatabase() {
 
     fun create(context: Context): VedDatabase =
       Room.databaseBuilder(context.applicationContext, VedDatabase::class.java, DB_NAME)
-        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+        .addMigrations(
+          MIGRATION_1_2,
+          MIGRATION_2_3,
+          MIGRATION_3_4,
+          MIGRATION_4_5,
+          MIGRATION_5_6,
+        )
         .addCallback(SEED_SYSTEM_SKILLS_CALLBACK)
         .build()
   }

@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material3.Icon
@@ -39,6 +40,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -50,6 +52,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.data.util.CodeSyntaxHighlighter
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.LocalVedColors
 import kotlinx.coroutines.delay
@@ -464,6 +467,7 @@ fun MarkdownText(
   modifier: Modifier = Modifier,
   textColor: Color = MaterialTheme.colorScheme.onSurface,
   isStreaming: Boolean = false,
+  onExportCode: ((language: String, code: String) -> Unit)? = null,
 ) {
   val parser = remember { IncrementalMarkdownParser() }
   val parsed = parser.parse(markdown)
@@ -485,6 +489,7 @@ fun MarkdownText(
           codeBg = codeBg,
           accentColor = accentColor,
           appendCursor = appendCursor,
+          onExportCode = onExportCode,
         )
       }
     }
@@ -498,6 +503,7 @@ private fun MarkdownBlockItem(
   codeBg: Color,
   accentColor: Color,
   appendCursor: Boolean,
+  onExportCode: ((language: String, code: String) -> Unit)? = null,
 ) {
   when (block) {
     is MarkdownBlock.Heading -> {
@@ -587,16 +593,29 @@ private fun MarkdownBlockItem(
       }
     }
     is MarkdownBlock.CodeBlock -> {
-      CodeBlockCard(language = block.language, code = block.code)
+      CodeBlockCard(
+        language = block.language,
+        code = block.code,
+        onExportCode = onExportCode,
+      )
     }
   }
 }
 
 @Composable
-private fun CodeBlockCard(language: String, code: String) {
+private fun CodeBlockCard(
+  language: String,
+  code: String,
+  onExportCode: ((language: String, code: String) -> Unit)? = null,
+) {
   val clipboardManager = LocalClipboardManager.current
   val haptic = LocalHapticFeedback.current
   var copied by remember { mutableStateOf(false) }
+  val vedColors = LocalVedColors.current
+  val highlightedCode =
+    remember(code, language, vedColors.syntax) {
+      CodeSyntaxHighlighter.highlight(code = code, language = language, colors = vedColors.syntax)
+    }
 
   LaunchedEffect(copied) {
     if (copied) {
@@ -607,9 +626,9 @@ private fun CodeBlockCard(language: String, code: String) {
 
   Surface(
     shape = RoundedCornerShape(16.dp),
-    color = LocalVedColors.current.codeBackground,
+    color = vedColors.codeBackground,
     tonalElevation = 1.dp,
-    modifier = Modifier.fillMaxWidth(),
+    modifier = Modifier.fillMaxWidth().testTag("code_block_card"),
   ) {
     Column {
       Row(
@@ -625,21 +644,40 @@ private fun CodeBlockCard(language: String, code: String) {
           style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        IconButton(
-          onClick = {
-            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-            clipboardManager.setText(AnnotatedString(code))
-            copied = true
+        Row(verticalAlignment = Alignment.CenterVertically) {
+          if (onExportCode != null) {
+            IconButton(
+              onClick = {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onExportCode(language, code)
+              },
+              modifier = Modifier.testTag("export_code_block_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Outlined.FileDownload,
+                contentDescription = stringResource(R.string.cd_export_code),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(16.dp),
+              )
+            }
           }
-        ) {
-          Icon(
-            imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-            contentDescription = stringResource(R.string.cd_copy_message),
-            tint =
-              if (copied) MaterialTheme.colorScheme.primary
-              else MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(16.dp),
-          )
+          IconButton(
+            onClick = {
+              haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+              clipboardManager.setText(AnnotatedString(code))
+              copied = true
+            },
+            modifier = Modifier.testTag("copy_code_block_button"),
+          ) {
+            Icon(
+              imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+              contentDescription = stringResource(R.string.cd_copy_message),
+              tint =
+                if (copied) MaterialTheme.colorScheme.primary
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+              modifier = Modifier.size(16.dp),
+            )
+          }
         }
       }
 
@@ -650,7 +688,7 @@ private fun CodeBlockCard(language: String, code: String) {
             .padding(horizontal = 14.dp, vertical = 12.dp)
       ) {
         Text(
-          text = code,
+          text = highlightedCode,
           style =
             MaterialTheme.typography.bodyMedium.copy(
               fontFamily = JetBrainsMonoFontFamily,

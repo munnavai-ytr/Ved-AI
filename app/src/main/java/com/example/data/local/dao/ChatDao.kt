@@ -125,6 +125,24 @@ interface ChatDao {
   }
 
   @Query(
+    "UPDATE message_attachments SET storageUrl = :storageUrl, uploadStatus = :uploadStatus WHERE id = :attachmentId"
+  )
+  suspend fun updateAttachmentUploadState(
+    attachmentId: String,
+    storageUrl: String?,
+    uploadStatus: String?,
+  )
+
+  @Query(
+    "UPDATE message_attachments SET geminiFileUri = :geminiFileUri, geminiFileUploadedAt = :uploadedAt WHERE id = :attachmentId"
+  )
+  suspend fun updateAttachmentGeminiFileUri(
+    attachmentId: String,
+    geminiFileUri: String?,
+    uploadedAt: Long?,
+  )
+
+  @Query(
     """
     UPDATE messages
     SET content = :content,

@@ -14,6 +14,7 @@ import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.util.UUID
+import java.util.zip.ZipInputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -26,6 +27,17 @@ object AttachmentTypes {
   const val AUDIO = "audio"
   const val VIDEO = "video"
   const val TEXT = "text"
+  const val ZIP = "zip"
+}
+
+/**
+ * Background cloud upload lifecycle status for attachments offloaded to Supabase Storage.
+ */
+object AttachmentUploadStatus {
+  const val NONE = "none"
+  const val UPLOADING = "uploading"
+  const val UPLOADED = "uploaded"
+  const val FAILED = "failed"
 }
 
 /**
@@ -39,12 +51,20 @@ data class PendingAttachment(
   val mimeType: String,
   val localPath: String,
   val sizeBytes: Long,
+  val storageUrl: String? = null,
+  val uploadStatus: String = AttachmentUploadStatus.NONE,
+  val uploadProgress: Float = 0f,
+  val uploadError: String? = null,
+  val geminiFileUri: String? = null,
+  val needsCloudUpload: Boolean = false,
+  val fromArchiveName: String? = null,
 )
 
 enum class AttachmentFailureReason {
   PERMISSION_DENIED,
   DECODE_FAILED,
   UNSUPPORTED_BINARY,
+  UNSUPPORTED_ARCHIVE,
   TEXT_TOO_LONG,
   PAYLOAD_BUDGET_EXCEEDED,
   IO_ERROR,
@@ -53,6 +73,14 @@ enum class AttachmentFailureReason {
 sealed interface AttachmentPrepareResult {
   data class Success(val attachment: PendingAttachment) : AttachmentPrepareResult
 
+  data class ZipExtracted(
+    val archiveName: String,
+    val attachments: List<PendingAttachment>,
+    val skippedEntries: Int = 0,
+    val isPrimarilyCode: Boolean = false,
+    val summaryMessage: String,
+  ) : AttachmentPrepareResult
+
   data class Failure(
     val reason: AttachmentFailureReason,
     val userMessage: String,
@@ -60,9 +88,9 @@ sealed interface AttachmentPrepareResult {
 }
 
 /**
- * Handles reading, validating, compressing/copying, and encoding multi-file attachments
- * (images, PDFs, audio, video, and UTF-8 plain-text/code files) into app-private storage off
- * the main thread.
+ * Handles reading, validating, extracting (.zip), copying, and encoding multi-file attachments
+ * (images, PDFs, audio, video, ZIP archives, and UTF-8 plain-text/code files) into app-private
+ * storage off the main thread.
  */
 object AttachmentProcessor {
 
@@ -70,17 +98,25 @@ object AttachmentProcessor {
   private const val ATTACHMENTS_DIR = "chat_attachments"
 
   /**
-   * 15 MB combined base64 budget per request (~11.25 MB raw binary bytes across inlineData files).
+   * 15 MB combined base64 budget per inline request (~11.25 MB raw binary bytes).
+   * Binary attachments above [GEMINI_FILES_API_THRESHOLD_BYTES] use Gemini's resumable Files API,
+   * and attachments above [SUPABASE_OFFLOAD_THRESHOLD_BYTES] are also offloaded to Supabase Storage.
    */
   const val MAX_REQUEST_BASE64_BYTES = 15L * 1024L * 1024L
   const val MAX_COMBINED_BINARY_BYTES = (MAX_REQUEST_BASE64_BYTES * 3L) / 4L
-  const val MAX_SINGLE_VIDEO_BYTES = 10L * 1024L * 1024L
+  const val GEMINI_FILES_API_THRESHOLD_BYTES = 4L * 1024L * 1024L
+  const val SUPABASE_OFFLOAD_THRESHOLD_BYTES = MAX_REQUEST_BASE64_BYTES
+  const val MAX_CLOUD_SINGLE_FILE_BYTES = 100L * 1024L * 1024L
+  const val MAX_SINGLE_VIDEO_BYTES = MAX_CLOUD_SINGLE_FILE_BYTES
   const val MAX_TEXT_CHARS = 100_000
+  const val MAX_ZIP_ENTRIES = 100
+  const val MAX_ZIP_EXTRACTED_BYTES = 50L * 1024L * 1024L
   private const val MAX_RAW_TEXT_READ_BYTES = 512L * 1024L
 
   private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "bmp")
   private val AUDIO_EXTENSIONS = setOf("mp3", "wav", "m4a", "aac", "ogg", "flac", "opus")
   private val VIDEO_EXTENSIONS = setOf("mp4", "mov", "webm", "mkv", "3gp", "avi")
+  private val UNSUPPORTED_ARCHIVE_EXTENSIONS = setOf("rar", "7z", "tar", "gz", "tgz", "bz2", "xz")
   private val TEXT_EXTENSIONS =
     setOf(
       "txt",
@@ -101,6 +137,7 @@ object AttachmentProcessor {
       "html",
       "htm",
       "css",
+      "scss",
       "yaml",
       "yml",
       "toml",
@@ -123,11 +160,12 @@ object AttachmentProcessor {
       "properties",
       "log",
       "env",
+      "dart",
     )
 
   /**
-   * Prepares a picked [sourceUri], validates its format and size budget, and copies a
-   * ready-to-send file into app-private storage (`filesDir/chat_attachments/`).
+   * Prepares a picked [sourceUri], validates its format and size budget (or safely extracts a
+   * `.zip` archive), and copies ready-to-send files into app-private storage.
    */
   suspend fun prepareAttachment(
     context: Context,
@@ -141,16 +179,32 @@ object AttachmentProcessor {
       val displayName = resolveDisplayName(resolver, sourceUri)
       val reportedMime = runCatching { resolver.getType(sourceUri) }.getOrNull()
       val ext = displayName.substringAfterLast('.', "").lowercase()
-      val currentBinaryBytes =
+      val currentInlineBinaryBytes =
         existingAttachments
-          .filter { it.type != AttachmentTypes.TEXT }
+          .filter {
+            it.type != AttachmentTypes.TEXT &&
+              it.sizeBytes <= GEMINI_FILES_API_THRESHOLD_BYTES
+          }
           .sumOf { it.sizeBytes }
 
       when {
+        isZipFile(reportedMime, ext) ->
+          prepareZipArchive(
+            appContext = appContext,
+            resolver = resolver,
+            sourceUri = sourceUri,
+            displayName = displayName,
+            existingAttachments = existingAttachments,
+          )
+        isUnsupportedArchive(reportedMime, ext) ->
+          AttachmentPrepareResult.Failure(
+            AttachmentFailureReason.UNSUPPORTED_ARCHIVE,
+            "Only .zip archives are supported",
+          )
         isImageFile(reportedMime, ext) ->
-          prepareImageAttachment(appContext, sourceUri, displayName, currentBinaryBytes)
+          prepareImageAttachment(appContext, sourceUri, displayName, currentInlineBinaryBytes)
         isPdfFile(reportedMime, ext) ->
-          preparePdfAttachment(appContext, resolver, sourceUri, displayName, currentBinaryBytes)
+          preparePdfAttachment(appContext, resolver, sourceUri, displayName, currentInlineBinaryBytes)
         isAudioFile(reportedMime, ext) ->
           prepareAudioAttachment(
             appContext = appContext,
@@ -159,7 +213,7 @@ object AttachmentProcessor {
             displayName = displayName,
             reportedMime = reportedMime,
             ext = ext,
-            currentBinaryBytes = currentBinaryBytes,
+            currentInlineBinaryBytes = currentInlineBinaryBytes,
           )
         isVideoFile(reportedMime, ext) ->
           prepareVideoAttachment(
@@ -169,7 +223,7 @@ object AttachmentProcessor {
             displayName = displayName,
             reportedMime = reportedMime,
             ext = ext,
-            currentBinaryBytes = currentBinaryBytes,
+            currentInlineBinaryBytes = currentInlineBinaryBytes,
           )
         isKnownTextFile(reportedMime, ext) ->
           prepareTextAttachment(
@@ -180,7 +234,6 @@ object AttachmentProcessor {
             reportedMime = reportedMime,
           )
         else ->
-          // Unknown MIME/extension: safely attempt strict UTF-8 decode and reject binary data.
           prepareTextAttachment(
             appContext = appContext,
             resolver = resolver,
@@ -191,11 +244,179 @@ object AttachmentProcessor {
       }
     }
 
+  private suspend fun prepareZipArchive(
+    appContext: Context,
+    resolver: ContentResolver,
+    sourceUri: Uri,
+    displayName: String,
+    existingAttachments: List<PendingAttachment>,
+  ): AttachmentPrepareResult {
+    val archiveName = displayName.ifBlank { "archive.zip" }
+    val extractDir = File(appContext.cacheDir, "zip_extract_${UUID.randomUUID()}").apply { mkdirs() }
+    val extractCanonicalRoot = extractDir.canonicalFile
+
+    return try {
+      val input =
+        resolver.openInputStream(sourceUri)
+          ?: return AttachmentPrepareResult.Failure(
+            AttachmentFailureReason.IO_ERROR,
+            "Could not open archive \"$archiveName\".",
+          )
+
+      val preparedEntries = ArrayList<PendingAttachment>()
+      var currentRunningList = existingAttachments.toMutableList()
+      var entryCount = 0
+      var totalExtractedBytes = 0L
+      var skippedCount = 0
+
+      input.use { rawStream ->
+        ZipInputStream(rawStream).use { zip ->
+          var entry = zip.nextEntry
+          while (entry != null) {
+            if (!entry.isDirectory) {
+              val rawEntryName = entry.name
+              if (shouldIgnoreZipEntry(rawEntryName)) {
+                zip.closeEntry()
+                entry = zip.nextEntry
+                continue
+              }
+
+              entryCount++
+              if (entryCount > MAX_ZIP_ENTRIES) {
+                return AttachmentPrepareResult.Failure(
+                  AttachmentFailureReason.PAYLOAD_BUDGET_EXCEEDED,
+                  "\"$archiveName\" contains more than $MAX_ZIP_ENTRIES files and cannot be extracted safely.",
+                )
+              }
+
+              // Zip-Slip path traversal guard using canonical path verification
+              val normalizedTarget = File(extractDir, rawEntryName).canonicalFile
+              if (!normalizedTarget.path.startsWith(extractCanonicalRoot.path + File.separator)) {
+                return AttachmentPrepareResult.Failure(
+                  AttachmentFailureReason.DECODE_FAILED,
+                  "Archive \"$archiveName\" contains an unsafe file path and was rejected.",
+                )
+              }
+
+              normalizedTarget.parentFile?.mkdirs()
+              FileOutputStream(normalizedTarget).use { out ->
+                val buf = ByteArray(16 * 1024)
+                while (true) {
+                  val read = zip.read(buf)
+                  if (read <= 0) break
+                  totalExtractedBytes += read
+                  if (totalExtractedBytes > MAX_ZIP_EXTRACTED_BYTES) {
+                    return AttachmentPrepareResult.Failure(
+                      AttachmentFailureReason.PAYLOAD_BUDGET_EXCEEDED,
+                      "\"$archiveName\" expands beyond the 50 MB safe extraction limit.",
+                    )
+                  }
+                  out.write(buf, 0, read)
+                }
+              }
+
+              // Skip nested archives inside ZIPs cleanly while keeping supported files
+              val entryExt = normalizedTarget.name.substringAfterLast('.', "").lowercase()
+              if (entryExt == "zip" || entryExt in UNSUPPORTED_ARCHIVE_EXTENSIONS) {
+                skippedCount++
+              } else {
+                val entryDisplayName = rawEntryName.trimStart('/', '\\')
+                val entryResult =
+                  prepareExtractedFile(
+                    appContext = appContext,
+                    extractedFile = normalizedTarget,
+                    relativeDisplayName = entryDisplayName,
+                    archiveName = archiveName,
+                    existingAttachments = currentRunningList,
+                  )
+                when (entryResult) {
+                  is AttachmentPrepareResult.Success -> {
+                    preparedEntries.add(entryResult.attachment)
+                    currentRunningList.add(entryResult.attachment)
+                  }
+                  else -> skippedCount++
+                }
+              }
+            }
+            zip.closeEntry()
+            entry = zip.nextEntry
+          }
+        }
+      }
+
+      if (preparedEntries.isEmpty()) {
+        return AttachmentPrepareResult.Failure(
+          AttachmentFailureReason.DECODE_FAILED,
+          "No supported text, code, image, audio, video, or PDF files were found inside \"$archiveName\".",
+        )
+      }
+
+      val primarilyCode = CodeModeHelper.isPrimarilyCodeArchive(preparedEntries)
+      val summary =
+        if (skippedCount > 0) {
+          "Extracted ${preparedEntries.size} files from $archiveName ($skippedCount skipped)"
+        } else {
+          "Extracted ${preparedEntries.size} files from $archiveName"
+        }
+
+      AttachmentPrepareResult.ZipExtracted(
+        archiveName = archiveName,
+        attachments = preparedEntries,
+        skippedEntries = skippedCount,
+        isPrimarilyCode = primarilyCode,
+        summaryMessage = summary,
+      )
+    } catch (se: SecurityException) {
+      Log.e(TAG, "SecurityException reading ZIP URI: $sourceUri", se)
+      AttachmentPrepareResult.Failure(
+        AttachmentFailureReason.PERMISSION_DENIED,
+        "Permission denied reading \"$archiveName\". Please select the file again.",
+      )
+    } catch (t: Throwable) {
+      Log.e(TAG, "Error extracting ZIP archive $sourceUri", t)
+      AttachmentPrepareResult.Failure(
+        AttachmentFailureReason.DECODE_FAILED,
+        "Could not extract \"$archiveName\": ${t.message ?: "corrupted archive"}",
+      )
+    } finally {
+      extractDir.deleteRecursively()
+    }
+  }
+
+  private suspend fun prepareExtractedFile(
+    appContext: Context,
+    extractedFile: File,
+    relativeDisplayName: String,
+    archiveName: String,
+    existingAttachments: List<PendingAttachment>,
+  ): AttachmentPrepareResult {
+    val fileUri = Uri.fromFile(extractedFile)
+    return when (val result = prepareAttachment(appContext, fileUri, existingAttachments)) {
+      is AttachmentPrepareResult.Success ->
+        AttachmentPrepareResult.Success(
+          result.attachment.copy(
+            displayName = relativeDisplayName.ifBlank { result.attachment.displayName },
+            fromArchiveName = archiveName,
+          )
+        )
+      else -> result
+    }
+  }
+
+  private fun shouldIgnoreZipEntry(rawName: String): Boolean {
+    val normalized = rawName.replace('\\', '/')
+    val base = normalized.substringAfterLast('/')
+    return normalized.startsWith("__MACOSX/") ||
+      normalized.contains("/__MACOSX/") ||
+      base == ".DS_Store" ||
+      base.startsWith("._")
+  }
+
   private fun prepareImageAttachment(
     appContext: Context,
     sourceUri: Uri,
     displayName: String,
-    currentBinaryBytes: Long,
+    currentInlineBinaryBytes: Long,
   ): AttachmentPrepareResult {
     val dir = File(appContext.filesDir, ATTACHMENTS_DIR).apply { mkdirs() }
     val id = UUID.randomUUID().toString()
@@ -223,16 +444,17 @@ object AttachmentProcessor {
     }
 
     val compressedBytes = outFile.length()
-    if (currentBinaryBytes + compressedBytes > MAX_COMBINED_BINARY_BYTES) {
+    val needsCloud = compressedBytes > SUPABASE_OFFLOAD_THRESHOLD_BYTES
+    val usesFilesApi = compressedBytes > GEMINI_FILES_API_THRESHOLD_BYTES
+    if (!usesFilesApi && currentInlineBinaryBytes + compressedBytes > MAX_COMBINED_BINARY_BYTES) {
       outFile.delete()
       return AttachmentPrepareResult.Failure(
         AttachmentFailureReason.PAYLOAD_BUDGET_EXCEEDED,
-        "Attachments exceed the 15 MB request limit.",
+        "Attachments exceed the 15 MB inline request limit.",
       )
     }
 
-    val safeName =
-      if (displayName.isBlank()) "image.jpg" else displayName
+    val safeName = if (displayName.isBlank()) "image.jpg" else displayName
     return AttachmentPrepareResult.Success(
       PendingAttachment(
         id = id,
@@ -241,6 +463,8 @@ object AttachmentProcessor {
         mimeType = "image/jpeg",
         localPath = outFile.absolutePath,
         sizeBytes = compressedBytes,
+        needsCloudUpload = needsCloud,
+        uploadStatus = if (needsCloud) AttachmentUploadStatus.UPLOADING else AttachmentUploadStatus.NONE,
       )
     )
   }
@@ -250,84 +474,19 @@ object AttachmentProcessor {
     resolver: ContentResolver,
     sourceUri: Uri,
     displayName: String,
-    currentBinaryBytes: Long,
-  ): AttachmentPrepareResult {
-    val dir = File(appContext.filesDir, ATTACHMENTS_DIR).apply { mkdirs() }
-    val id = UUID.randomUUID().toString()
-    val outFile = File(dir, "$id.pdf")
-
-    return try {
-      val reportedSize = queryFileSize(resolver, sourceUri)
-      if (reportedSize != null && currentBinaryBytes + reportedSize > MAX_COMBINED_BINARY_BYTES) {
-        return AttachmentPrepareResult.Failure(
-          AttachmentFailureReason.PAYLOAD_BUDGET_EXCEEDED,
-          "Adding \"$displayName\" would exceed the 15 MB request limit.",
-        )
-      }
-
-      val input = resolver.openInputStream(sourceUri)
-      if (input == null) {
-        Log.e(TAG, "openInputStream returned null for PDF URI: $sourceUri")
-        return AttachmentPrepareResult.Failure(
-          AttachmentFailureReason.IO_ERROR,
-          "Could not open PDF \"$displayName\".",
-        )
-      }
-
-      var totalCopied = 0L
-      input.use { src ->
-        FileOutputStream(outFile).use { dst ->
-          val buffer = ByteArray(16 * 1024)
-          while (true) {
-            val read = src.read(buffer)
-            if (read <= 0) break
-            totalCopied += read
-            if (currentBinaryBytes + totalCopied > MAX_COMBINED_BINARY_BYTES) {
-              outFile.delete()
-              return AttachmentPrepareResult.Failure(
-                AttachmentFailureReason.PAYLOAD_BUDGET_EXCEEDED,
-                "Adding \"$displayName\" exceeds the 15 MB request limit.",
-              )
-            }
-            dst.write(buffer, 0, read)
-          }
-        }
-      }
-
-      if (totalCopied <= 0L) {
-        outFile.delete()
-        return AttachmentPrepareResult.Failure(
-          AttachmentFailureReason.DECODE_FAILED,
-          "Selected PDF \"$displayName\" is empty.",
-        )
-      }
-
-      AttachmentPrepareResult.Success(
-        PendingAttachment(
-          id = id,
-          type = AttachmentTypes.PDF,
-          displayName = displayName.ifBlank { "document.pdf" },
-          mimeType = "application/pdf",
-          localPath = outFile.absolutePath,
-          sizeBytes = totalCopied,
-        )
-      )
-    } catch (se: SecurityException) {
-      Log.e(TAG, "SecurityException reading PDF URI: $sourceUri", se)
-      outFile.delete()
-      AttachmentPrepareResult.Failure(
-        AttachmentFailureReason.PERMISSION_DENIED,
-        "Permission denied reading \"$displayName\". Please select the file again.",
-      )
-    } catch (t: Throwable) {
-      Log.e(TAG, "Error preparing PDF attachment $sourceUri", t)
-      outFile.delete()
-      AttachmentPrepareResult.Failure(
-        AttachmentFailureReason.IO_ERROR,
-        "Could not read PDF \"$displayName\": ${t.message ?: "I/O error"}",
-      )
-    }
-  }
+    currentInlineBinaryBytes: Long,
+  ): AttachmentPrepareResult =
+    prepareBinaryStreamAttachment(
+      appContext = appContext,
+      resolver = resolver,
+      sourceUri = sourceUri,
+      displayName = displayName.ifBlank { "document.pdf" },
+      attachmentType = AttachmentTypes.PDF,
+      resolvedMime = "application/pdf",
+      fileExtension = "pdf",
+      typeLabel = "PDF",
+      currentInlineBinaryBytes = currentInlineBinaryBytes,
+    )
 
   private fun prepareAudioAttachment(
     appContext: Context,
@@ -336,7 +495,7 @@ object AttachmentProcessor {
     displayName: String,
     reportedMime: String?,
     ext: String,
-    currentBinaryBytes: Long,
+    currentInlineBinaryBytes: Long,
   ): AttachmentPrepareResult {
     val resolvedMime =
       reportedMime
@@ -353,9 +512,7 @@ object AttachmentProcessor {
       resolvedMime = resolvedMime,
       fileExtension = fileExt,
       typeLabel = "audio file",
-      currentBinaryBytes = currentBinaryBytes,
-      maxSingleFileBytes = null,
-      singleFileLimitMessage = null,
+      currentInlineBinaryBytes = currentInlineBinaryBytes,
     )
   }
 
@@ -366,7 +523,7 @@ object AttachmentProcessor {
     displayName: String,
     reportedMime: String?,
     ext: String,
-    currentBinaryBytes: Long,
+    currentInlineBinaryBytes: Long,
   ): AttachmentPrepareResult {
     val resolvedMime =
       reportedMime
@@ -383,10 +540,7 @@ object AttachmentProcessor {
       resolvedMime = resolvedMime,
       fileExtension = fileExt,
       typeLabel = "video file",
-      currentBinaryBytes = currentBinaryBytes,
-      maxSingleFileBytes = MAX_SINGLE_VIDEO_BYTES,
-      singleFileLimitMessage =
-        "This video is too large to attach (max ~10 MB). Try a shorter clip.",
+      currentInlineBinaryBytes = currentInlineBinaryBytes,
     )
   }
 
@@ -399,9 +553,7 @@ object AttachmentProcessor {
     resolvedMime: String,
     fileExtension: String,
     typeLabel: String,
-    currentBinaryBytes: Long,
-    maxSingleFileBytes: Long?,
-    singleFileLimitMessage: String?,
+    currentInlineBinaryBytes: Long,
   ): AttachmentPrepareResult {
     val dir = File(appContext.filesDir, ATTACHMENTS_DIR).apply { mkdirs() }
     val id = UUID.randomUUID().toString()
@@ -409,19 +561,11 @@ object AttachmentProcessor {
 
     return try {
       val reportedSize = queryFileSize(resolver, sourceUri)
-      if (reportedSize != null) {
-        if (maxSingleFileBytes != null && reportedSize > maxSingleFileBytes) {
-          return AttachmentPrepareResult.Failure(
-            AttachmentFailureReason.PAYLOAD_BUDGET_EXCEEDED,
-            singleFileLimitMessage ?: "\"$displayName\" is too large to attach.",
-          )
-        }
-        if (currentBinaryBytes + reportedSize > MAX_COMBINED_BINARY_BYTES) {
-          return AttachmentPrepareResult.Failure(
-            AttachmentFailureReason.PAYLOAD_BUDGET_EXCEEDED,
-            "Adding \"$displayName\" would exceed the 15 MB request limit.",
-          )
-        }
+      if (reportedSize != null && reportedSize > MAX_CLOUD_SINGLE_FILE_BYTES) {
+        return AttachmentPrepareResult.Failure(
+          AttachmentFailureReason.PAYLOAD_BUDGET_EXCEEDED,
+          "\"$displayName\" exceeds the 100 MB maximum file size.",
+        )
       }
 
       val input = resolver.openInputStream(sourceUri)
@@ -441,18 +585,11 @@ object AttachmentProcessor {
             val read = src.read(buffer)
             if (read <= 0) break
             totalCopied += read
-            if (maxSingleFileBytes != null && totalCopied > maxSingleFileBytes) {
+            if (totalCopied > MAX_CLOUD_SINGLE_FILE_BYTES) {
               outFile.delete()
               return AttachmentPrepareResult.Failure(
                 AttachmentFailureReason.PAYLOAD_BUDGET_EXCEEDED,
-                singleFileLimitMessage ?: "\"$displayName\" is too large to attach.",
-              )
-            }
-            if (currentBinaryBytes + totalCopied > MAX_COMBINED_BINARY_BYTES) {
-              outFile.delete()
-              return AttachmentPrepareResult.Failure(
-                AttachmentFailureReason.PAYLOAD_BUDGET_EXCEEDED,
-                "Adding \"$displayName\" exceeds the 15 MB request limit.",
+                "\"$displayName\" exceeds the 100 MB maximum file size.",
               )
             }
             dst.write(buffer, 0, read)
@@ -468,6 +605,16 @@ object AttachmentProcessor {
         )
       }
 
+      val usesFilesApi = totalCopied > GEMINI_FILES_API_THRESHOLD_BYTES
+      if (!usesFilesApi && currentInlineBinaryBytes + totalCopied > MAX_COMBINED_BINARY_BYTES) {
+        outFile.delete()
+        return AttachmentPrepareResult.Failure(
+          AttachmentFailureReason.PAYLOAD_BUDGET_EXCEEDED,
+          "Adding \"$displayName\" exceeds the 15 MB inline request limit.",
+        )
+      }
+
+      val needsCloudUpload = totalCopied > SUPABASE_OFFLOAD_THRESHOLD_BYTES
       AttachmentPrepareResult.Success(
         PendingAttachment(
           id = id,
@@ -476,6 +623,9 @@ object AttachmentProcessor {
           mimeType = resolvedMime,
           localPath = outFile.absolutePath,
           sizeBytes = totalCopied,
+          needsCloudUpload = needsCloudUpload,
+          uploadStatus =
+            if (needsCloudUpload) AttachmentUploadStatus.UPLOADING else AttachmentUploadStatus.NONE,
         )
       )
     } catch (se: SecurityException) {
@@ -595,7 +745,7 @@ object AttachmentProcessor {
   }
 
   /**
-   * Encodes a local binary file (JPEG image or PDF) to Base64 without newlines, returning null on error.
+   * Encodes a local binary file (JPEG image, PDF, audio, or small video) to Base64 without newlines.
    */
   suspend fun readFileAsBase64(context: Context, localPathOrUri: String): String? =
     withContext(Dispatchers.IO) {
@@ -612,7 +762,6 @@ object AttachmentProcessor {
           .onFailure { Log.e(TAG, "Failed to Base64 encode ${directFile.path}", it) }
           .getOrNull()
       }
-      // Fallback for legacy content URIs
       ImageProcessor.encodeUriToBase64(context, localPathOrUri)
     }
 
@@ -635,7 +784,9 @@ object AttachmentProcessor {
     val resolver = context.applicationContext.contentResolver
     val name = resolveDisplayName(resolver, uri)
     return try {
-      val input = resolver.openInputStream(uri) ?: return Result.failure(IllegalStateException("Could not open $name"))
+      val input =
+        resolver.openInputStream(uri)
+          ?: return Result.failure(IllegalStateException("Could not open $name"))
       val bytes =
         input.use { stream ->
           val out = ByteArrayOutputStream()
@@ -672,16 +823,16 @@ object AttachmentProcessor {
       return uri.lastPathSegment ?: "file"
     }
     runCatching {
-        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-          if (cursor.moveToFirst()) {
-            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            if (idx >= 0) {
-              val value = cursor.getString(idx)
-              if (!value.isNullOrBlank()) return value
-            }
+      resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+        if (cursor.moveToFirst()) {
+          val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+          if (idx >= 0) {
+            val value = cursor.getString(idx)
+            if (!value.isNullOrBlank()) return value
           }
         }
       }
+    }
     return uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { "file" } ?: "file"
   }
 
@@ -701,6 +852,19 @@ object AttachmentProcessor {
       }
       .getOrNull()
   }
+
+  internal fun isZipFile(mimeType: String?, ext: String): Boolean =
+    mimeType.equals("application/zip", ignoreCase = true) ||
+      mimeType.equals("application/x-zip-compressed", ignoreCase = true) ||
+      ext == "zip"
+
+  internal fun isUnsupportedArchive(mimeType: String?, ext: String): Boolean =
+    ext in UNSUPPORTED_ARCHIVE_EXTENSIONS ||
+      mimeType.equals("application/x-rar-compressed", ignoreCase = true) ||
+      mimeType.equals("application/vnd.rar", ignoreCase = true) ||
+      mimeType.equals("application/x-7z-compressed", ignoreCase = true) ||
+      mimeType.equals("application/x-tar", ignoreCase = true) ||
+      mimeType.equals("application/gzip", ignoreCase = true)
 
   internal fun isImageFile(mimeType: String?, ext: String): Boolean =
     mimeType?.startsWith("image/", ignoreCase = true) == true || ext in IMAGE_EXTENSIONS

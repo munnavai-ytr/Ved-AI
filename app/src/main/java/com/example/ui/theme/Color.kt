@@ -47,3 +47,18 @@ val VedDarkOnUserBubble = Color(0xFFF4F5F7)
 val VedDarkCodeBackground = Color(0xFF171920)
 val VedDarkError = Color(0xFFFF6B6B)
 val VedDarkErrorContainer = Color(0xFF3A1A1D)
+
+// Code syntax highlighting tokens — balanced contrast on codeBackground in both themes
+val VedLightSyntaxKeyword = Color(0xFF4F46E5)
+val VedLightSyntaxString = Color(0xFF0E7C5B)
+val VedLightSyntaxComment = Color(0xFF757982)
+val VedLightSyntaxNumber = Color(0xFFB45309)
+val VedLightSyntaxType = Color(0xFF0369A1)
+val VedLightSyntaxFunction = Color(0xFF7C3AED)
+
+val VedDarkSyntaxKeyword = Color(0xFF9AA3FF)
+val VedDarkSyntaxString = Color(0xFF6EE7B7)
+val VedDarkSyntaxComment = Color(0xFF7C8394)
+val VedDarkSyntaxNumber = Color(0xFFFBBF24)
+val VedDarkSyntaxType = Color(0xFF7DD3FC)
+val VedDarkSyntaxFunction = Color(0xFFC4B5FD)

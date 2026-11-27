@@ -97,6 +97,7 @@ import com.example.data.local.entity.MessageEntity
 import com.example.data.local.entity.SkillEntity
 import com.example.data.model.AiProvider
 import com.example.data.util.ChatTtsManager
+import com.example.data.util.CodeModeHelper
 import com.example.data.util.VoiceInputController
 import com.example.service.VedNotifications
 import com.example.ui.components.ChatDrawerContent
@@ -107,9 +108,11 @@ import com.example.ui.components.VedBrandMark
 import com.example.ui.components.extractPlainTextFromMarkdown
 import com.example.ui.viewmodel.ChatUiEvent
 import com.example.ui.viewmodel.ChatViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private val SuggestedPrompts =
   listOf(
@@ -150,6 +153,7 @@ fun ChatScreen(
   var pendingSendAction by remember { mutableStateOf<(() -> Unit)?>(null) }
 
   var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+  var pendingExportCode by remember { mutableStateOf<Pair<String, String>?>(null) }
   var cameraPermissionDeniedInSession by remember { mutableStateOf(false) }
   var micPermissionDeniedInSession by remember { mutableStateOf(false) }
 
@@ -268,6 +272,43 @@ fun ChatScreen(
       if (uris.isNotEmpty()) {
         persistReadPermissions(context, uris)
         viewModel.attachFiles(uris)
+      }
+    }
+
+  val exportCodeLauncher =
+    rememberLauncherForActivityResult(
+      contract = ActivityResultContracts.CreateDocument("*/*")
+    ) { uri ->
+      val pending = pendingExportCode
+      pendingExportCode = null
+      if (uri != null && pending != null) {
+        val (suggestedName, codeContent) = pending
+        scope.launch(Dispatchers.IO) {
+          val saved =
+            runCatching {
+              context.contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(codeContent.toByteArray(Charsets.UTF_8))
+              } ?: error("Output stream unavailable")
+            }
+          withContext(Dispatchers.Main) {
+            if (saved.isSuccess) {
+              snackbarHostState.showSnackbar(
+                context.getString(R.string.chat_code_exported, suggestedName)
+              )
+            } else {
+              snackbarHostState.showSnackbar(context.getString(R.string.chat_code_export_failed))
+            }
+          }
+        }
+      }
+    }
+
+  val onExportCode: (String, String) -> Unit =
+    remember(exportCodeLauncher) {
+      { language, code ->
+        val fileName = CodeModeHelper.defaultFileNameForLanguage(language)
+        pendingExportCode = fileName to code
+        exportCodeLauncher.launch(fileName)
       }
     }
 
@@ -695,8 +736,10 @@ fun ChatScreen(
                     attachments = item.attachments,
                     streamingTextFlow = viewModel.streamingText,
                     thinkingStatusText = uiState.thinkingStatusText,
+                    isTakingLonger = uiState.isTakingLongerThanUsual,
                     isLastAssistantMessage = index == lastAssistantIndex,
                     onRegenerate = onRegenerate,
+                    onExportCode = onExportCode,
                   )
                 } else {
                   val onEdit =
@@ -748,6 +791,7 @@ fun ChatScreen(
                     onBranchFromMessage = onBranch,
                     createdSkillName = createdSkillNameForItem,
                     onOpenCreatedSkill = onOpenCreatedSkillForItem,
+                    onExportCode = onExportCode,
                   )
                 }
               }
@@ -786,6 +830,7 @@ fun ChatScreen(
           onAttachFilesClick = onAttachFilesClick,
           onAttachUnsupportedClick = onAttachUnsupportedClick,
           onRemoveAttachment = onRemoveAttachment,
+          onRetryAttachmentUpload = viewModel::retryAttachmentUpload,
           hasEnabledSkills = uiState.enabledSkills.isNotEmpty(),
           pinnedSkill = uiState.pinnedSkill,
           onOpenSkillPicker = { showSkillPicker = true },
@@ -794,6 +839,11 @@ fun ChatScreen(
           onSlashCommandSelected = viewModel::onSlashCommandSelected,
           isListening = isListening,
           onVoiceInputClick = onVoiceInputClick,
+          isCodeMode = uiState.isCodeMode,
+          onToggleCodeMode = viewModel::toggleCodeMode,
+          showCodeModeSuggestion = uiState.showCodeModeSuggestion,
+          onAcceptCodeModeSuggestion = viewModel::acceptCodeModeSuggestion,
+          onDismissCodeModeSuggestion = viewModel::dismissCodeModeSuggestion,
         )
       }
     }

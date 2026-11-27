@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -36,6 +37,7 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.material.icons.outlined.PictureAsPdf
 import androidx.compose.material.icons.outlined.Videocam
@@ -91,8 +93,10 @@ fun StreamingChatMessageItem(
   attachments: List<MessageAttachmentEntity> = emptyList(),
   streamingTextFlow: StateFlow<String>,
   thinkingStatusText: String? = null,
+  isTakingLonger: Boolean = false,
   isLastAssistantMessage: Boolean,
   onRegenerate: () -> Unit,
+  onExportCode: ((language: String, code: String) -> Unit)? = null,
   modifier: Modifier = Modifier,
 ) {
   val streamedText by streamingTextFlow.collectAsStateWithLifecycle()
@@ -102,8 +106,10 @@ fun StreamingChatMessageItem(
     displayContent = streamedText,
     isStreaming = true,
     thinkingStatusText = thinkingStatusText,
+    isTakingLonger = isTakingLonger,
     isLastAssistantMessage = isLastAssistantMessage,
     onRegenerate = onRegenerate,
+    onExportCode = onExportCode,
     modifier = modifier,
   )
 }
@@ -122,6 +128,7 @@ fun ChatMessageItem(
   isLastAssistantMessage: Boolean,
   onRegenerate: () -> Unit,
   thinkingStatusText: String? = null,
+  isTakingLonger: Boolean = false,
   canEdit: Boolean = true,
   onEditMessage: (() -> Unit)? = null,
   isSpeaking: Boolean = false,
@@ -129,6 +136,7 @@ fun ChatMessageItem(
   onBranchFromMessage: (() -> Unit)? = null,
   createdSkillName: String? = null,
   onOpenCreatedSkill: (() -> Unit)? = null,
+  onExportCode: ((language: String, code: String) -> Unit)? = null,
   modifier: Modifier = Modifier,
 ) {
   if (message.role == MessageEntity.ROLE_USER) {
@@ -149,6 +157,7 @@ fun ChatMessageItem(
       isError = message.isError,
       isStreaming = isStreaming,
       thinkingStatusText = thinkingStatusText,
+      isTakingLonger = isTakingLonger,
       canRegenerate = isLastAssistantMessage && !isStreaming,
       completionTokens = message.completionTokens,
       onRegenerate = onRegenerate,
@@ -157,6 +166,7 @@ fun ChatMessageItem(
       onBranch = onBranchFromMessage,
       createdSkillName = createdSkillName,
       onOpenCreatedSkill = onOpenCreatedSkill,
+      onExportCode = onExportCode,
       modifier = modifier,
     )
   }
@@ -202,6 +212,7 @@ private fun UserMessageBubble(
               AttachmentTypes.PDF,
               AttachmentTypes.AUDIO,
               AttachmentTypes.VIDEO,
+              AttachmentTypes.ZIP,
               AttachmentTypes.TEXT -> MessageFileAttachmentChip(attachment = att)
             }
           }
@@ -297,6 +308,7 @@ private fun MessageFileAttachmentChip(attachment: MessageAttachmentEntity) {
       AttachmentTypes.PDF -> Icons.Outlined.PictureAsPdf
       AttachmentTypes.AUDIO -> Icons.Outlined.MusicNote
       AttachmentTypes.VIDEO -> Icons.Outlined.Videocam
+      AttachmentTypes.ZIP -> Icons.Outlined.FolderZip
       else -> Icons.Outlined.Description
     }
   val badgeText =
@@ -304,6 +316,7 @@ private fun MessageFileAttachmentChip(attachment: MessageAttachmentEntity) {
       AttachmentTypes.PDF -> stringResource(R.string.chat_attachment_pdf_badge)
       AttachmentTypes.AUDIO -> stringResource(R.string.chat_attachment_audio_badge)
       AttachmentTypes.VIDEO -> stringResource(R.string.chat_attachment_video_badge)
+      AttachmentTypes.ZIP -> stringResource(R.string.chat_attachment_zip_badge)
       else -> null
     }
 
@@ -357,6 +370,7 @@ private fun AssistantMessageBlock(
   isError: Boolean,
   isStreaming: Boolean,
   thinkingStatusText: String? = null,
+  isTakingLonger: Boolean = false,
   canRegenerate: Boolean,
   completionTokens: Int?,
   onRegenerate: () -> Unit,
@@ -365,6 +379,7 @@ private fun AssistantMessageBlock(
   onBranch: (() -> Unit)? = null,
   createdSkillName: String? = null,
   onOpenCreatedSkill: (() -> Unit)? = null,
+  onExportCode: ((language: String, code: String) -> Unit)? = null,
   modifier: Modifier = Modifier,
 ) {
   val clipboard = LocalClipboardManager.current
@@ -429,6 +444,7 @@ private fun AssistantMessageBlock(
     if (content.isBlank() && isStreaming) {
       ThinkingIndicator(
         thinkingStatusText = thinkingStatusText,
+        isTakingLonger = isTakingLonger,
         modifier = Modifier.padding(vertical = 2.dp),
       )
     } else if (isError) {
@@ -449,6 +465,7 @@ private fun AssistantMessageBlock(
         markdown = content,
         isStreaming = isStreaming,
         textColor = MaterialTheme.colorScheme.onSurface,
+        onExportCode = if (!isStreaming) onExportCode else null,
         modifier = Modifier.fillMaxWidth(),
       )
     }
@@ -613,61 +630,75 @@ private fun AssistantMessageBlock(
 @Composable
 private fun ThinkingIndicator(
   thinkingStatusText: String? = null,
+  isTakingLonger: Boolean = false,
   modifier: Modifier = Modifier,
 ) {
   val transition = rememberInfiniteTransition(label = "thinking_dots")
   val dotColor = MaterialTheme.colorScheme.onSurfaceVariant
   val liveStatus = thinkingStatusText?.takeIf { it.isNotBlank() }
 
-  Row(
+  Column(
     modifier = modifier.testTag("thinking_indicator"),
-    verticalAlignment = Alignment.CenterVertically,
-    horizontalArrangement = Arrangement.spacedBy(8.dp),
+    verticalArrangement = Arrangement.spacedBy(4.dp),
   ) {
-    if (liveStatus != null) {
-      AnimatedContent(
-        targetState = liveStatus,
-        transitionSpec = {
-          (fadeIn(tween(220)) + slideInVertically(tween(220)) { it / 4 }) togetherWith
-            (fadeOut(tween(150)) + slideOutVertically(tween(150)) { -it / 4 })
-        },
-        label = "thinking_live_status",
-        modifier = Modifier.weight(1f, fill = false),
-      ) { statusLabel ->
+    Row(
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      if (liveStatus != null) {
+        AnimatedContent(
+          targetState = liveStatus,
+          transitionSpec = {
+            (fadeIn(tween(220)) + slideInVertically(tween(220)) { it / 4 }) togetherWith
+              (fadeOut(tween(150)) + slideOutVertically(tween(150)) { -it / 4 })
+          },
+          label = "thinking_live_status",
+          modifier = Modifier.weight(1f, fill = false),
+        ) { statusLabel ->
+          Text(
+            text = statusLabel,
+            style = MaterialTheme.typography.bodyMedium,
+            color = dotColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.testTag("thinking_live_status_text"),
+          )
+        }
+      } else {
         Text(
-          text = statusLabel,
+          text = stringResource(R.string.chat_thinking),
           style = MaterialTheme.typography.bodyMedium,
           color = dotColor,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-          modifier = Modifier.testTag("thinking_live_status_text"),
         )
       }
-    } else {
-      Text(
-        text = stringResource(R.string.chat_thinking),
-        style = MaterialTheme.typography.bodyMedium,
-        color = dotColor,
-      )
-    }
-    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-      repeat(3) { index ->
-        val alpha by
-          transition.animateFloat(
-            initialValue = 0.25f,
-            targetValue = 0.95f,
-            animationSpec =
-              infiniteRepeatable(
-                animation = tween(durationMillis = 600, delayMillis = index * 160),
-                repeatMode = RepeatMode.Reverse,
-              ),
-            label = "thinking_dot_$index",
+      Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        repeat(3) { index ->
+          val alpha by
+            transition.animateFloat(
+              initialValue = 0.25f,
+              targetValue = 0.95f,
+              animationSpec =
+                infiniteRepeatable(
+                  animation = tween(durationMillis = 600, delayMillis = index * 160),
+                  repeatMode = RepeatMode.Reverse,
+                ),
+              label = "thinking_dot_$index",
+            )
+          Box(
+            modifier =
+              Modifier.size(5.dp).alpha(alpha).clip(CircleShape).background(dotColor)
           )
-        Box(
-          modifier =
-            Modifier.size(5.dp).alpha(alpha).clip(CircleShape).background(dotColor)
-        )
+        }
       }
+    }
+
+    if (isTakingLonger) {
+      Text(
+        text = stringResource(R.string.chat_thinking_slow_notice),
+        style = MaterialTheme.typography.bodySmall,
+        color = dotColor.copy(alpha = 0.78f),
+        modifier = Modifier.testTag("thinking_slow_notice"),
+      )
     }
   }
 }

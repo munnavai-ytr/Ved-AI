@@ -22,15 +22,18 @@ import com.example.data.model.FallbackOpenRouterModels
 import com.example.data.preferences.UserPreferences
 import com.example.data.preferences.UserPreferencesRepository
 import com.example.data.remote.GeminiApiService
+import com.example.data.remote.GeminiFilesUploader
 import com.example.data.remote.GeminiModelDto
 import com.example.data.remote.OpenRouterApiService
 import com.example.data.remote.StreamChunk
 import com.example.data.remote.StreamingAiClient
+import com.example.data.remote.SupabaseStorageManager
 import com.example.data.security.ApiKeyStore
 import com.example.data.security.KeySource
 import com.example.data.util.AttachmentPrepareResult
 import com.example.data.util.AttachmentProcessor
 import com.example.data.util.AttachmentTypes
+import com.example.data.util.AttachmentUploadStatus
 import com.example.data.util.ImageProcessor
 import com.example.data.util.MemoryPromptHelper
 import com.example.data.util.PendingAttachment
@@ -90,6 +93,9 @@ class ChatRepository(
   private val openRouterApi: OpenRouterApiService,
   private val apiKeyStore: ApiKeyStore,
   private val preferencesRepository: UserPreferencesRepository,
+  private val supabaseStorageManager: SupabaseStorageManager =
+    SupabaseStorageManager(preferencesRepository),
+  private val geminiFilesUploader: GeminiFilesUploader? = null,
 ) {
 
   private val backupJson = Json {
@@ -435,6 +441,40 @@ class ChatRepository(
   ): AttachmentPrepareResult =
     AttachmentProcessor.prepareAttachment(appContext, uri, existingAttachments)
 
+  suspend fun uploadAttachmentToSupabase(
+    attachment: PendingAttachment,
+    onProgress: (Float) -> Unit = {},
+  ): Result<String> {
+    val result =
+      supabaseStorageManager.uploadAttachment(
+        attachmentId = attachment.id,
+        localPath = attachment.localPath,
+        displayName = attachment.displayName,
+        mimeType = attachment.mimeType,
+        onProgress = onProgress,
+      )
+    result
+      .onSuccess { url ->
+        runCatching {
+          chatDao.updateAttachmentUploadState(
+            attachmentId = attachment.id,
+            storageUrl = url,
+            uploadStatus = AttachmentUploadStatus.UPLOADED,
+          )
+        }
+      }
+      .onFailure {
+        runCatching {
+          chatDao.updateAttachmentUploadState(
+            attachmentId = attachment.id,
+            storageUrl = null,
+            uploadStatus = AttachmentUploadStatus.FAILED,
+          )
+        }
+      }
+    return result
+  }
+
   suspend fun createConversation(
     provider: AiProvider,
     modelId: String,
@@ -485,6 +525,11 @@ class ChatRepository(
             mimeType = pending.mimeType,
             localPath = pending.localPath,
             sizeBytes = pending.sizeBytes,
+            storageUrl = pending.storageUrl,
+            uploadStatus = pending.uploadStatus.takeIf { it != AttachmentUploadStatus.NONE },
+            geminiFileUri = pending.geminiFileUri,
+            geminiFileUploadedAt =
+              if (pending.geminiFileUri != null) timestamp else null,
           )
         }
       } else if (!imageUri.isNullOrBlank()) {
@@ -660,14 +705,17 @@ class ChatRepository(
     skillsIndexBlock: String = "",
     activeSkillBlock: String = "",
     attachmentsByMessageId: Map<String, List<MessageAttachmentEntity>> = emptyMap(),
+    codeModeInstruction: String = "",
+    prepMs: Long = 0L,
   ): Flow<StreamChunk> = flow {
     val binaryBase64ByPath = mutableMapOf<String, String>()
+    val geminiFileUriByPath = mutableMapOf<String, String>()
     val textContentByPath = mutableMapOf<String, String>()
     var totalBase64Bytes = 0L
 
     val allAttachments = attachmentsByMessageId.values.flatten()
     if (allAttachments.isNotEmpty() || history.any { !it.imageUri.isNullOrBlank() }) {
-      var budgetError: String? = null
+      var prepError: String? = null
       withContext(Dispatchers.IO) {
         if (allAttachments.isNotEmpty()) {
           for (att in allAttachments) {
@@ -676,16 +724,55 @@ class ChatRepository(
               AttachmentTypes.PDF,
               AttachmentTypes.AUDIO,
               AttachmentTypes.VIDEO -> {
-                if (provider == AiProvider.GEMINI && !binaryBase64ByPath.containsKey(att.localPath)) {
-                  val b64 = AttachmentProcessor.readFileAsBase64(appContext, att.localPath)
-                  if (!b64.isNullOrBlank()) {
-                    totalBase64Bytes += b64.length
-                    if (totalBase64Bytes > AttachmentProcessor.MAX_REQUEST_BASE64_BYTES) {
-                      budgetError =
-                        "Combined attachments in this conversation exceed the 15 MB request payload limit."
-                      return@withContext
+                if (provider == AiProvider.GEMINI) {
+                  val needsFilesApi = att.sizeBytes > AttachmentProcessor.GEMINI_FILES_API_THRESHOLD_BYTES
+                  if (needsFilesApi || !att.geminiFileUri.isNullOrBlank()) {
+                    val cachedValid =
+                      GeminiFilesUploader.isGeminiFileUriValid(
+                        uri = att.geminiFileUri,
+                        uploadedAtMs = att.geminiFileUploadedAt,
+                      )
+                    if (cachedValid) {
+                      geminiFileUriByPath[att.localPath] = att.geminiFileUri!!
+                      continue
                     }
-                    binaryBase64ByPath[att.localPath] = b64
+                    if (geminiFilesUploader != null) {
+                      val uploadResult =
+                        geminiFilesUploader.uploadFile(
+                          apiKey = apiKey,
+                          localPath = att.localPath,
+                          displayName = att.displayName,
+                          mimeType = att.mimeType,
+                        )
+                      val uploadedUri = uploadResult.getOrElse { err ->
+                        prepError =
+                          err.message
+                            ?: "Could not upload \"${att.displayName}\" to Gemini Files API."
+                        return@withContext
+                      }
+                      geminiFileUriByPath[att.localPath] = uploadedUri
+                      runCatching {
+                        chatDao.updateAttachmentGeminiFileUri(
+                          attachmentId = att.id,
+                          geminiFileUri = uploadedUri,
+                          uploadedAt = System.currentTimeMillis(),
+                        )
+                      }
+                      continue
+                    }
+                  }
+
+                  if (!binaryBase64ByPath.containsKey(att.localPath)) {
+                    val b64 = AttachmentProcessor.readFileAsBase64(appContext, att.localPath)
+                    if (!b64.isNullOrBlank()) {
+                      totalBase64Bytes += b64.length
+                      if (totalBase64Bytes > AttachmentProcessor.MAX_REQUEST_BASE64_BYTES) {
+                        prepError =
+                          "Combined inline attachments in this conversation exceed the 15 MB request payload limit."
+                        return@withContext
+                      }
+                      binaryBase64ByPath[att.localPath] = b64
+                    }
                   }
                 }
               }
@@ -711,8 +798,8 @@ class ChatRepository(
                 if (!b64.isNullOrBlank()) {
                   totalBase64Bytes += b64.length
                   if (totalBase64Bytes > AttachmentProcessor.MAX_REQUEST_BASE64_BYTES) {
-                    budgetError =
-                      "Combined attachments in this conversation exceed the 15 MB request payload limit."
+                    prepError =
+                      "Combined inline attachments in this conversation exceed the 15 MB request payload limit."
                     return@withContext
                   }
                   binaryBase64ByPath[uriStr] = b64
@@ -723,8 +810,8 @@ class ChatRepository(
         }
       }
 
-      if (budgetError != null) {
-        emit(StreamChunk.Error(budgetError!!))
+      if (prepError != null) {
+        emit(StreamChunk.Error(prepError!!))
         return@flow
       }
     }
@@ -743,6 +830,9 @@ class ChatRepository(
         attachmentsByMessageId = attachmentsByMessageId,
         binaryBase64ByPath = binaryBase64ByPath,
         textContentByPath = textContentByPath,
+        geminiFileUriByPath = geminiFileUriByPath,
+        codeModeInstruction = codeModeInstruction,
+        prepMs = prepMs,
       )
     )
   }

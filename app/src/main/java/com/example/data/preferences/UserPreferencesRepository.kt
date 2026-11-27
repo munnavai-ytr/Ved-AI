@@ -30,6 +30,7 @@ data class UserPreferences(
   val systemPrompt: String = "",
   val showSuggestedReplies: Boolean = true,
   val voiceInputLanguage: String = "system",
+  val supabaseAnonymousUserId: String = "",
 ) {
   val activeModelId: String
     get() =
@@ -55,6 +56,7 @@ class UserPreferencesRepository(private val context: Context) {
         systemPrompt = prefs[KEY_SYSTEM_PROMPT] ?: "",
         showSuggestedReplies = prefs[KEY_SHOW_SUGGESTED_REPLIES] ?: true,
         voiceInputLanguage = prefs[KEY_VOICE_INPUT_LANGUAGE] ?: "system",
+        supabaseAnonymousUserId = prefs[KEY_SUPABASE_ANON_USER_ID] ?: "",
       )
     }
 
@@ -90,6 +92,10 @@ class UserPreferencesRepository(private val context: Context) {
     context.vedDataStore.edit { it[KEY_VOICE_INPUT_LANGUAGE] = lang }
   }
 
+  suspend fun setSupabaseAnonymousUserId(userId: String) {
+    context.vedDataStore.edit { it[KEY_SUPABASE_ANON_USER_ID] = userId }
+  }
+
   private companion object {
     val KEY_ACTIVE_PROVIDER = stringPreferencesKey("active_provider")
     val KEY_GEMINI_MODEL = stringPreferencesKey("gemini_model")
@@ -99,5 +105,6 @@ class UserPreferencesRepository(private val context: Context) {
     val KEY_SYSTEM_PROMPT = stringPreferencesKey("system_prompt")
     val KEY_SHOW_SUGGESTED_REPLIES = booleanPreferencesKey("show_suggested_replies")
     val KEY_VOICE_INPUT_LANGUAGE = stringPreferencesKey("voice_input_language")
+    val KEY_SUPABASE_ANON_USER_ID = stringPreferencesKey("supabase_anon_user_id")
   }
 }

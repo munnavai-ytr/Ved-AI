@@ -1,16 +1,25 @@
 package com.example.data.remote
 
+import android.util.Log
 import com.example.data.local.entity.MessageAttachmentEntity
 import com.example.data.local.entity.MessageEntity
 import com.example.data.model.AiProvider
-import com.example.data.util.AttachmentProcessor
 import com.example.data.util.AttachmentTypes
+import com.example.data.util.CodeModeHelper
 import com.example.data.util.MemoryPromptHelper
 import java.io.IOException
+import java.net.SocketTimeoutException
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -37,9 +46,14 @@ sealed interface StreamChunk {
 }
 
 /**
- * Low-overhead Server-Sent Events (SSE) client for Gemini and OpenRouter streaming chat APIs.
+ * Low-overhead Server-Sent Events (SSE) client for Gemini and OpenRouter streaming chat APIs,
+ * supporting Gemini Files API `fileData` references, Code Mode system instructions, bounded SSE
+ * idle watchdogs, immediate job-linked socket cancellation, and structured single-line latency logs.
  */
-class StreamingAiClient(private val okHttpClient: OkHttpClient) {
+class StreamingAiClient(
+  private val okHttpClient: OkHttpClient,
+  private val nonStreamingClient: OkHttpClient = okHttpClient,
+) {
 
   fun streamChat(
     provider: AiProvider,
@@ -54,11 +68,36 @@ class StreamingAiClient(private val okHttpClient: OkHttpClient) {
     attachmentsByMessageId: Map<String, List<MessageAttachmentEntity>> = emptyMap(),
     binaryBase64ByPath: Map<String, String> = emptyMap(),
     textContentByPath: Map<String, String> = emptyMap(),
+    geminiFileUriByPath: Map<String, String> = emptyMap(),
+    codeModeInstruction: String = "",
+    prepMs: Long = 0L,
   ): Flow<StreamChunk> = callbackFlow {
-    var activeCall: okhttp3.Call? = null
+    val activeCall = AtomicReference<okhttp3.Call?>(null)
+    val reqId = UUID.randomUUID().toString().take(8)
+    val startMs = monotonicMs()
+    var headersMs = -1L
+    var ttfbMs = -1L
+    var statusLabel = "canceled"
+
+    val lastActivityMs = AtomicLong(startMs)
+    val stalledByWatchdog = AtomicBoolean(false)
 
     val job =
       launch(Dispatchers.IO) {
+        coroutineContext[Job]?.invokeOnCompletion { activeCall.get()?.cancel() }
+
+        val watchdogJob =
+          launch {
+            while (isActive) {
+              delay(1_000L)
+              if (monotonicMs() - lastActivityMs.get() >= STREAM_IDLE_WATCHDOG_MS) {
+                stalledByWatchdog.set(true)
+                activeCall.get()?.cancel()
+                break
+              }
+            }
+          }
+
         try {
           val supportsThinkingAttempt =
             provider == AiProvider.GEMINI && modelSupportsThinking(modelId)
@@ -81,6 +120,8 @@ class StreamingAiClient(private val okHttpClient: OkHttpClient) {
                   attachmentsByMessageId = attachmentsByMessageId,
                   binaryBase64ByPath = binaryBase64ByPath,
                   textContentByPath = textContentByPath,
+                  geminiFileUriByPath = geminiFileUriByPath,
+                  codeModeInstruction = codeModeInstruction,
                 )
               AiProvider.OPENROUTER ->
                 buildOpenRouterRequest(
@@ -95,21 +136,29 @@ class StreamingAiClient(private val okHttpClient: OkHttpClient) {
                   includeAccuracyAndMemory = true,
                   attachmentsByMessageId = attachmentsByMessageId,
                   textContentByPath = textContentByPath,
+                  codeModeInstruction = codeModeInstruction,
                 )
             }
 
           var response =
-            okHttpClient.newCall(createRequest(supportsThinkingAttempt)).also { activeCall = it }.execute()
+            okHttpClient.newCall(createRequest(supportsThinkingAttempt)).also { activeCall.set(it) }.execute()
+          lastActivityMs.set(monotonicMs())
+          headersMs = monotonicMs() - startMs
 
+          // Strictly capped single retry when a model rejects thinkingConfig
           if (!response.isSuccessful && supportsThinkingAttempt) {
             val errorBody = response.body?.string().orEmpty()
             val statusCode = response.code
             if (isUnsupportedThinkingConfigError(statusCode, errorBody)) {
               response.close()
+              lastActivityMs.set(monotonicMs())
               response =
-                okHttpClient.newCall(createRequest(false)).also { activeCall = it }.execute()
+                okHttpClient.newCall(createRequest(false)).also { activeCall.set(it) }.execute()
+              lastActivityMs.set(monotonicMs())
+              headersMs = monotonicMs() - startMs
             } else {
               response.close()
+              statusLabel = "http_$statusCode"
               trySend(StreamChunk.Error(parseApiError(statusCode, errorBody, provider)))
               close()
               return@launch
@@ -119,6 +168,7 @@ class StreamingAiClient(private val okHttpClient: OkHttpClient) {
           response.use { activeResponse ->
             if (!activeResponse.isSuccessful) {
               val errorBody = activeResponse.body?.string().orEmpty()
+              statusLabel = "http_${activeResponse.code}"
               trySend(StreamChunk.Error(parseApiError(activeResponse.code, errorBody, provider)))
               close()
               return@launch
@@ -126,6 +176,7 @@ class StreamingAiClient(private val okHttpClient: OkHttpClient) {
 
             val source = activeResponse.body?.source()
             if (source == null) {
+              statusLabel = "empty_body"
               trySend(StreamChunk.Error("Empty response stream from ${provider.displayName}."))
               close()
               return@launch
@@ -136,6 +187,7 @@ class StreamingAiClient(private val okHttpClient: OkHttpClient) {
 
             while (!source.exhausted()) {
               val line = source.readUtf8Line() ?: break
+              lastActivityMs.set(monotonicMs())
               if (line.isBlank() || line.startsWith(":")) continue
 
               if (line.startsWith("data:")) {
@@ -150,6 +202,7 @@ class StreamingAiClient(private val okHttpClient: OkHttpClient) {
                   }
 
                 if (parsed.error != null) {
+                  statusLabel = "api_error"
                   trySend(StreamChunk.Error(parsed.error))
                   close()
                   return@launch
@@ -162,6 +215,7 @@ class StreamingAiClient(private val okHttpClient: OkHttpClient) {
                 }
                 if (parsed.parts.isNotEmpty()) {
                   for (part in parsed.parts) {
+                    if (ttfbMs < 0L) ttfbMs = monotonicMs() - startMs
                     if (part.isThought) {
                       trySend(StreamChunk.Thinking(part.text))
                     } else {
@@ -169,11 +223,13 @@ class StreamingAiClient(private val okHttpClient: OkHttpClient) {
                     }
                   }
                 } else if (!parsed.text.isNullOrEmpty()) {
+                  if (ttfbMs < 0L) ttfbMs = monotonicMs() - startMs
                   trySend(StreamChunk.Delta(parsed.text))
                 }
               }
             }
 
+            statusLabel = "completed"
             trySend(
               StreamChunk.Completed(
                 promptTokens = latestPromptTokens,
@@ -183,20 +239,39 @@ class StreamingAiClient(private val okHttpClient: OkHttpClient) {
             close()
           }
         } catch (e: IOException) {
-          if (activeCall?.isCanceled() != true) {
+          val isStallTimeout = stalledByWatchdog.get() || e is SocketTimeoutException
+          if (isStallTimeout) {
+            statusLabel = "stalled"
+            trySend(StreamChunk.Error(STALLED_CONNECTION_MESSAGE))
+          } else if (activeCall.get()?.isCanceled() != true) {
+            statusLabel = "io_error"
             trySend(
               StreamChunk.Error(e.message ?: "Network error while contacting ${provider.displayName}.")
             )
           }
           close()
         } catch (e: Exception) {
+          statusLabel = "error"
           trySend(StreamChunk.Error(e.message ?: "Unexpected error while streaming response."))
           close()
+        } finally {
+          watchdogJob.cancel()
+          val totalMs = monotonicMs() - startMs
+          logStreamMetrics(
+            reqId = reqId,
+            provider = provider.id,
+            modelId = modelId,
+            prepMs = prepMs,
+            headersMs = headersMs,
+            ttfbMs = ttfbMs,
+            totalMs = totalMs,
+            status = statusLabel,
+          )
         }
       }
 
     awaitClose {
-      activeCall?.cancel()
+      activeCall.get()?.cancel()
       job.cancel()
     }
   }
@@ -255,7 +330,7 @@ class StreamingAiClient(private val okHttpClient: OkHttpClient) {
         }
 
       runCatching {
-          okHttpClient.newCall(request).execute().use { response ->
+          nonStreamingClient.newCall(request).execute().use { response ->
             if (!response.isSuccessful) return@use null
             val raw = response.body?.string().orEmpty()
             val extracted =
@@ -341,7 +416,7 @@ class StreamingAiClient(private val okHttpClient: OkHttpClient) {
         }
 
       runCatching {
-          okHttpClient.newCall(request).execute().use { response ->
+          nonStreamingClient.newCall(request).execute().use { response ->
             if (!response.isSuccessful) return@use emptyList()
             val raw = response.body?.string().orEmpty()
             val extracted =
@@ -394,6 +469,8 @@ class StreamingAiClient(private val okHttpClient: OkHttpClient) {
     attachmentsByMessageId: Map<String, List<MessageAttachmentEntity>> = emptyMap(),
     binaryBase64ByPath: Map<String, String> = emptyMap(),
     textContentByPath: Map<String, String> = emptyMap(),
+    geminiFileUriByPath: Map<String, String> = emptyMap(),
+    codeModeInstruction: String = "",
   ): Request {
     val action = if (stream) "streamGenerateContent?alt=sse" else "generateContent"
     val url = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:$action"
@@ -404,7 +481,8 @@ class StreamingAiClient(private val okHttpClient: OkHttpClient) {
       val partsArray = JSONArray()
       val msgAttachments = attachmentsByMessageId[msg.id].orEmpty()
 
-      val combinedText = buildMessageTextWithTextAttachments(msg.content, msgAttachments, textContentByPath)
+      val combinedText =
+        buildMessageTextWithTextAttachments(msg.content, msgAttachments, textContentByPath)
       if (combinedText.isNotBlank()) {
         partsArray.put(JSONObject().put("text", combinedText))
       }
@@ -417,20 +495,28 @@ class StreamingAiClient(private val okHttpClient: OkHttpClient) {
               att.type == AttachmentTypes.AUDIO ||
               att.type == AttachmentTypes.VIDEO
           ) {
-            val base64 = binaryBase64ByPath[att.localPath]
-            if (!base64.isNullOrBlank()) {
-              val mime =
-                att.mimeType.takeIf { it.isNotBlank() }
-                  ?: when (att.type) {
-                    AttachmentTypes.PDF -> "application/pdf"
-                    AttachmentTypes.AUDIO -> "audio/mpeg"
-                    AttachmentTypes.VIDEO -> "video/mp4"
-                    else -> "image/jpeg"
-                  }
+            val mime =
+              att.mimeType.takeIf { it.isNotBlank() }
+                ?: when (att.type) {
+                  AttachmentTypes.PDF -> "application/pdf"
+                  AttachmentTypes.AUDIO -> "audio/mpeg"
+                  AttachmentTypes.VIDEO -> "video/mp4"
+                  else -> "image/jpeg"
+                }
+            val fileUri = geminiFileUriByPath[att.localPath] ?: att.geminiFileUri
+            if (!fileUri.isNullOrBlank()) {
               partsArray.put(
                 JSONObject()
-                  .put("inlineData", JSONObject().put("mimeType", mime).put("data", base64))
+                  .put("fileData", JSONObject().put("mimeType", mime).put("fileUri", fileUri))
               )
+            } else {
+              val base64 = binaryBase64ByPath[att.localPath]
+              if (!base64.isNullOrBlank()) {
+                partsArray.put(
+                  JSONObject()
+                    .put("inlineData", JSONObject().put("mimeType", mime).put("data", base64))
+                )
+              }
             }
           }
         }
@@ -461,6 +547,7 @@ class StreamingAiClient(private val okHttpClient: OkHttpClient) {
         memoryContext = memoryContext,
         skillsIndexBlock = skillsIndexBlock,
         activeSkillBlock = activeSkillBlock,
+        codeModeInstruction = codeModeInstruction,
         includeAccuracyAndMemory = includeAccuracyAndMemory,
       )
     if (finalSystemInstruction.isNotEmpty()) {
@@ -499,6 +586,7 @@ class StreamingAiClient(private val okHttpClient: OkHttpClient) {
     includeAccuracyAndMemory: Boolean = true,
     attachmentsByMessageId: Map<String, List<MessageAttachmentEntity>> = emptyMap(),
     textContentByPath: Map<String, String> = emptyMap(),
+    codeModeInstruction: String = "",
   ): Request {
     val messagesArray = JSONArray()
     val finalSystemInstruction =
@@ -507,6 +595,7 @@ class StreamingAiClient(private val okHttpClient: OkHttpClient) {
         memoryContext = memoryContext,
         skillsIndexBlock = skillsIndexBlock,
         activeSkillBlock = activeSkillBlock,
+        codeModeInstruction = codeModeInstruction,
         includeAccuracyAndMemory = includeAccuracyAndMemory,
       )
     if (finalSystemInstruction.isNotEmpty()) {
@@ -548,26 +637,17 @@ class StreamingAiClient(private val okHttpClient: OkHttpClient) {
     attachments: List<MessageAttachmentEntity>,
     textContentByPath: Map<String, String>,
   ): String {
-    val textBlocks =
+    val textPairs =
       attachments
         .filter { it.type == AttachmentTypes.TEXT }
         .mapNotNull { att ->
-          val content = textContentByPath[att.localPath]
-          if (content != null) {
-            AttachmentProcessor.formatTextAttachmentForPrompt(att.displayName, content)
-          } else {
-            null
-          }
+          val content = textContentByPath[att.localPath] ?: return@mapNotNull null
+          att.displayName to content
         }
-    if (textBlocks.isEmpty()) return baseContent
-
-    return buildString {
-      if (baseContent.isNotBlank()) {
-        append(baseContent.trimEnd())
-        append("\n\n")
-      }
-      append(textBlocks.joinToString(separator = "\n\n"))
-    }
+    return CodeModeHelper.assembleCombinedTextAttachmentsWithCap(
+      baseContent = baseContent,
+      textAttachments = textPairs,
+    ).combinedText
   }
 
   private fun resolveSystemInstruction(
@@ -575,6 +655,7 @@ class StreamingAiClient(private val okHttpClient: OkHttpClient) {
     memoryContext: String,
     skillsIndexBlock: String,
     activeSkillBlock: String,
+    codeModeInstruction: String,
     includeAccuracyAndMemory: Boolean,
   ): String {
     return if (includeAccuracyAndMemory) {
@@ -584,11 +665,32 @@ class StreamingAiClient(private val okHttpClient: OkHttpClient) {
         leadingInstruction = ACCURACY_SYSTEM_INSTRUCTION,
         skillsIndexBlock = skillsIndexBlock,
         activeSkillBlock = activeSkillBlock,
+        codeModeInstruction = codeModeInstruction,
       )
     } else {
       customSystemPrompt.trim()
     }
   }
+
+  private fun logStreamMetrics(
+    reqId: String,
+    provider: String,
+    modelId: String,
+    prepMs: Long,
+    headersMs: Long,
+    ttfbMs: Long,
+    totalMs: Long,
+    status: String,
+  ) {
+    runCatching {
+      Log.i(
+        TAG,
+        "stream_metrics reqId=$reqId provider=$provider model=$modelId prepMs=$prepMs headersMs=$headersMs ttfbMs=$ttfbMs totalMs=$totalMs status=$status",
+      )
+    }
+  }
+
+  private fun monotonicMs(): Long = System.nanoTime() / 1_000_000L
 
   internal data class ParsedSsePart(
     val text: String,
@@ -702,15 +804,14 @@ class StreamingAiClient(private val okHttpClient: OkHttpClient) {
   }
 
   companion object {
+    private const val TAG = "StreamingAiClient"
+    const val STREAM_IDLE_WATCHDOG_MS = 55_000L
+    const val STALLED_CONNECTION_MESSAGE = "Connection stalled, please retry."
+
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     private val WHITESPACE_REGEX = Regex("\\s+")
     private val LIST_PREFIX_REGEX = Regex("^(?:[-*•]+|\\d+[.)])\\s*")
 
-    // Note: Actual model behavior ultimately depends on which underlying model is selected
-    // (e.g., Gemini vs. an OpenRouter-routed Claude or GPT model). This baseline instruction
-    // improves honesty and calibration across providers, but cannot guarantee zero hallucination
-    // because hallucination resistance is an inherent property of the underlying model itself,
-    // not something any system prompt can fully control.
     private const val ACCURACY_SYSTEM_INSTRUCTION =
       "Follow these standards for every response:\n" +
         "1. If you are not confident about a fact, number, date, name, or claim, say so explicitly rather than presenting it as certain. Use phrases like \"I'm not certain, but...\" or \"I don't have reliable information on this\" instead of guessing confidently.\n" +

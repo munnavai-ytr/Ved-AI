@@ -54,6 +54,8 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
         run: |
           : > .env
           if [ -n "$GEMINI_API_KEY" ]; then
@@ -61,6 +63,12 @@ jobs:
           fi
           if [ -n "$OPENROUTER_API_KEY" ]; then
             echo "OPENROUTER_API_KEY=${OPENROUTER_API_KEY}" >> .env
+          fi
+          if [ -n "$SUPABASE_URL" ]; then
+            echo "SUPABASE_URL=${SUPABASE_URL}" >> .env
+          fi
+          if [ -n "$SUPABASE_ANON_KEY" ]; then
+            echo "SUPABASE_ANON_KEY=${SUPABASE_ANON_KEY}" >> .env
           fi
 
       - name: Generate Gradle wrapper if missing

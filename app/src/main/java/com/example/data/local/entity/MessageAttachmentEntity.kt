@@ -35,6 +35,10 @@ data class MessageAttachmentEntity(
   val mimeType: String,
   val localPath: String,
   val sizeBytes: Long = 0L,
+  val storageUrl: String? = null,
+  val uploadStatus: String? = null,
+  val geminiFileUri: String? = null,
+  val geminiFileUploadedAt: Long? = null,
 )
 
 /**

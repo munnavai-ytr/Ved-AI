@@ -19,10 +19,21 @@ import androidx.core.view.WindowCompat
 import com.example.data.model.ThemeMode
 
 @Immutable
+data class VedSyntaxColors(
+  val keyword: Color = VedLightSyntaxKeyword,
+  val string: Color = VedLightSyntaxString,
+  val comment: Color = VedLightSyntaxComment,
+  val number: Color = VedLightSyntaxNumber,
+  val typeOrTag: Color = VedLightSyntaxType,
+  val function: Color = VedLightSyntaxFunction,
+)
+
+@Immutable
 data class VedExtendedColors(
   val userBubble: Color,
   val onUserBubble: Color,
   val codeBackground: Color,
+  val syntax: VedSyntaxColors = VedSyntaxColors(),
 )
 
 val LocalVedColors =
@@ -31,6 +42,7 @@ val LocalVedColors =
       userBubble = VedLightUserBubble,
       onUserBubble = VedLightOnUserBubble,
       codeBackground = VedLightCodeBackground,
+      syntax = VedSyntaxColors(),
     )
   }
 
@@ -111,12 +123,30 @@ fun VedTheme(
         userBubble = VedDarkUserBubble,
         onUserBubble = VedDarkOnUserBubble,
         codeBackground = VedDarkCodeBackground,
+        syntax =
+          VedSyntaxColors(
+            keyword = VedDarkSyntaxKeyword,
+            string = VedDarkSyntaxString,
+            comment = VedDarkSyntaxComment,
+            number = VedDarkSyntaxNumber,
+            typeOrTag = VedDarkSyntaxType,
+            function = VedDarkSyntaxFunction,
+          ),
       )
     } else {
       VedExtendedColors(
         userBubble = VedLightUserBubble,
         onUserBubble = VedLightOnUserBubble,
         codeBackground = VedLightCodeBackground,
+        syntax =
+          VedSyntaxColors(
+            keyword = VedLightSyntaxKeyword,
+            string = VedLightSyntaxString,
+            comment = VedLightSyntaxComment,
+            number = VedLightSyntaxNumber,
+            typeOrTag = VedLightSyntaxType,
+            function = VedLightSyntaxFunction,
+          ),
       )
     }
 

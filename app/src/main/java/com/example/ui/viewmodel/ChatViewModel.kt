@@ -14,8 +14,11 @@ import com.example.data.model.FallbackGeminiModels
 import com.example.data.preferences.UserPreferences
 import com.example.data.repository.ChatRepository
 import com.example.data.repository.DeletedConversationBackup
+import com.example.data.repository.ResolvedSkillContext
 import com.example.data.util.AttachmentPrepareResult
 import com.example.data.util.AttachmentTypes
+import com.example.data.util.AttachmentUploadStatus
+import com.example.data.util.CodeModeHelper
 import com.example.data.util.PendingAttachment
 import com.example.data.util.SkillCreatorHelper
 import com.example.data.util.SlashCommandSuggestion
@@ -28,6 +31,7 @@ import com.example.service.SuggestedRepliesState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -44,7 +48,9 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Stable structural UI state for [ChatScreen]. Deliberately excludes rapidly changing
@@ -61,6 +67,7 @@ data class ChatUiState(
   val messages: List<MessageWithAttachments> = emptyList(),
   val streamingMessageId: String? = null,
   val thinkingStatusText: String? = null,
+  val isTakingLongerThanUsual: Boolean = false,
   val isGenerating: Boolean = false,
   val activeProvider: AiProvider = AiProvider.GEMINI,
   val activeModelId: String = FallbackGeminiModels.first().id,
@@ -75,6 +82,8 @@ data class ChatUiState(
   val createdSkillName: String? = null,
   val createdSkillMessageId: String? = null,
   val voiceInputLanguage: String = "system",
+  val isCodeMode: Boolean = false,
+  val showCodeModeSuggestion: Boolean = false,
 ) {
   val pinnedSkill: SkillEntity?
     get() = pinnedSkillId?.let { id -> enabledSkills.firstOrNull { it.id == id } }
@@ -118,6 +127,10 @@ class ChatViewModel(
   private val _editingMessageId = MutableStateFlow<String?>(null)
   private val _pendingAttachments = MutableStateFlow<List<PendingAttachment>>(emptyList())
   private val _pinnedSkillId = MutableStateFlow<String?>(null)
+  private val _isCodeMode = MutableStateFlow(false)
+  private val _showCodeModeSuggestion = MutableStateFlow(false)
+  private var codeModeSuggestedInSession = false
+  private val uploadJobs = mutableMapOf<String, Job>()
 
   private val _events = MutableSharedFlow<ChatUiEvent>(extraBufferCapacity = 8)
   val events: SharedFlow<ChatUiEvent> = _events.asSharedFlow()
@@ -221,10 +234,12 @@ class ChatViewModel(
 
   private val composerMetaFlow =
     combine(
-      combine(generationCoordinator.generationMeta, generationCoordinator.thinkingStatus) {
-        meta,
-        thinkingStatus ->
-        meta to thinkingStatus
+      combine(
+        generationCoordinator.generationMeta,
+        generationCoordinator.thinkingStatus,
+        generationCoordinator.isTakingLongerThanUsual,
+      ) { meta, thinkingStatus, isSlow ->
+        Triple(meta, thinkingStatus, isSlow)
       },
       _editingMessageId,
       _pendingAttachments,
@@ -232,16 +247,23 @@ class ChatViewModel(
       combine(
         generationCoordinator.suggestedReplies,
         generationCoordinator.createdSkillBanner,
-      ) { suggested, createdBanner -> suggested to createdBanner },
-    ) { genPair, editingId, attachments, pinnedSkillId, extras ->
+        _isCodeMode,
+        _showCodeModeSuggestion,
+      ) { suggested, createdBanner, codeMode, suggestCodeMode ->
+        ComposerExtras(suggested, createdBanner, codeMode, suggestCodeMode)
+      },
+    ) { genTriple, editingId, attachments, pinnedSkillId, extras ->
       ComposerMeta(
-        generationMeta = genPair.first,
-        thinkingStatusText = genPair.second,
+        generationMeta = genTriple.first,
+        thinkingStatusText = genTriple.second,
+        isTakingLongerThanUsual = genTriple.third,
         editingMessageId = editingId,
         pendingAttachments = attachments,
         pinnedSkillId = pinnedSkillId,
-        suggestedReplies = extras.first,
-        createdSkillBanner = extras.second,
+        suggestedReplies = extras.suggestedReplies,
+        createdSkillBanner = extras.createdSkillBanner,
+        isCodeMode = extras.isCodeMode,
+        showCodeModeSuggestion = extras.showCodeModeSuggestion,
       )
     }
 
@@ -285,6 +307,8 @@ class ChatViewModel(
           } else {
             null
           }
+        val activeSlowNotice =
+          genMeta.isGenerating && genMeta.conversationId == activeId && composer.isTakingLongerThanUsual
         val showSuggested = engineMeta.prefs.showSuggestedReplies
         val suggestedState = composer.suggestedReplies
         val lastMessageId = messages.lastOrNull()?.message?.id
@@ -317,6 +341,7 @@ class ChatViewModel(
           messages = messages,
           streamingMessageId = activeStreamingId,
           thinkingStatusText = activeThinkingStatus,
+          isTakingLongerThanUsual = activeSlowNotice,
           isGenerating = genMeta.isGenerating,
           activeProvider = engineMeta.prefs.activeProvider,
           activeModelId = engineMeta.prefs.activeModelId,
@@ -331,6 +356,8 @@ class ChatViewModel(
           createdSkillName = createdBanner?.skillName,
           createdSkillMessageId = createdBanner?.messageId,
           voiceInputLanguage = engineMeta.prefs.voiceInputLanguage,
+          isCodeMode = composer.isCodeMode,
+          showCodeModeSuggestion = composer.showCodeModeSuggestion,
         )
       }
       .stateIn(
@@ -341,6 +368,30 @@ class ChatViewModel(
 
   fun onInputChanged(value: String) {
     _inputText.value = value
+    if (!_isCodeMode.value && !codeModeSuggestedInSession && CodeModeHelper.looksLikeCode(value)) {
+      codeModeSuggestedInSession = true
+      _showCodeModeSuggestion.value = true
+    }
+  }
+
+  fun toggleCodeMode() {
+    val next = !_isCodeMode.value
+    _isCodeMode.value = next
+    if (next) {
+      _showCodeModeSuggestion.value = false
+      codeModeSuggestedInSession = true
+    }
+  }
+
+  fun acceptCodeModeSuggestion() {
+    codeModeSuggestedInSession = true
+    _showCodeModeSuggestion.value = false
+    _isCodeMode.value = true
+  }
+
+  fun dismissCodeModeSuggestion() {
+    codeModeSuggestedInSession = true
+    _showCodeModeSuggestion.value = false
   }
 
   fun appendVoiceTranscript(transcript: String) {
@@ -403,11 +454,39 @@ class ChatViewModel(
 
       var currentList = _pendingAttachments.value
       var firstError: String? = null
+      var firstInfo: String? = null
       for (uri in uris) {
         when (val result = repository.prepareAttachment(uri, currentList)) {
           is AttachmentPrepareResult.Success -> {
-            currentList = currentList + result.attachment
+            val att = result.attachment
+            currentList = currentList + att
             _pendingAttachments.value = currentList
+            if (att.needsCloudUpload) {
+              startBackgroundUpload(att)
+            }
+            if (!_isCodeMode.value &&
+              !codeModeSuggestedInSession &&
+              CodeModeHelper.isCodeFileName(att.displayName)
+            ) {
+              codeModeSuggestedInSession = true
+              _showCodeModeSuggestion.value = true
+            }
+          }
+          is AttachmentPrepareResult.ZipExtracted -> {
+            currentList = currentList + result.attachments
+            _pendingAttachments.value = currentList
+            for (att in result.attachments) {
+              if (att.needsCloudUpload) {
+                startBackgroundUpload(att)
+              }
+            }
+            if (firstInfo == null) {
+              firstInfo = result.summaryMessage
+            }
+            if (result.isPrimarilyCode && !_isCodeMode.value && !codeModeSuggestedInSession) {
+              codeModeSuggestedInSession = true
+              _showCodeModeSuggestion.value = true
+            }
           }
           is AttachmentPrepareResult.Failure -> {
             if (firstError == null) {
@@ -418,12 +497,74 @@ class ChatViewModel(
       }
       if (firstError != null) {
         _events.tryEmit(ChatUiEvent.ShowMessage(firstError!!))
+      } else if (firstInfo != null) {
+        _events.tryEmit(ChatUiEvent.ShowMessage(firstInfo!!))
       }
     }
   }
 
+  fun retryAttachmentUpload(attachmentId: String) {
+    val target = _pendingAttachments.value.firstOrNull { it.id == attachmentId } ?: return
+    val reset =
+      target.copy(
+        uploadStatus = AttachmentUploadStatus.UPLOADING,
+        uploadProgress = 0f,
+        uploadError = null,
+      )
+    updatePendingAttachment(attachmentId) { reset }
+    startBackgroundUpload(reset)
+  }
+
   fun removePendingAttachment(attachmentId: String) {
+    uploadJobs.remove(attachmentId)?.cancel()
     _pendingAttachments.value = _pendingAttachments.value.filterNot { it.id == attachmentId }
+  }
+
+  private fun startBackgroundUpload(attachment: PendingAttachment) {
+    uploadJobs[attachment.id]?.cancel()
+    uploadJobs[attachment.id] =
+      viewModelScope.launch(Dispatchers.IO) {
+        val result =
+          repository.uploadAttachmentToSupabase(attachment) { fraction ->
+            updatePendingAttachment(attachment.id) {
+              it.copy(
+                uploadStatus = AttachmentUploadStatus.UPLOADING,
+                uploadProgress = fraction,
+                uploadError = null,
+              )
+            }
+          }
+        result
+          .onSuccess { url ->
+            updatePendingAttachment(attachment.id) {
+              it.copy(
+                storageUrl = url,
+                uploadStatus = AttachmentUploadStatus.UPLOADED,
+                uploadProgress = 1f,
+                uploadError = null,
+              )
+            }
+          }
+          .onFailure { err ->
+            updatePendingAttachment(attachment.id) {
+              it.copy(
+                uploadStatus = AttachmentUploadStatus.FAILED,
+                uploadProgress = 0f,
+                uploadError = err.message ?: "Upload failed",
+              )
+            }
+          }
+        uploadJobs.remove(attachment.id)
+      }
+  }
+
+  private fun updatePendingAttachment(
+    attachmentId: String,
+    transform: (PendingAttachment) -> PendingAttachment,
+  ) {
+    _pendingAttachments.update { list ->
+      list.map { item -> if (item.id == attachmentId) transform(item) else item }
+    }
   }
 
   fun notifyAttachmentsUnsupportedForOpenRouter() {
@@ -518,15 +659,26 @@ class ChatViewModel(
           attachmentsToSend.firstOrNull()?.displayName ?: "Attachment question"
         }
 
+      val prepStartMs = System.nanoTime() / 1_000_000L
+      val codeModeActive = _isCodeMode.value
+      val codeModeInstruction =
+        if (codeModeActive) CodeModeHelper.CODE_MODE_SYSTEM_INSTRUCTION else ""
+
       val prepared =
         coroutineScope {
-          val memoryDeferred = async(Dispatchers.IO) { repository.buildMemoryContextBlock() }
+          val memoryDeferred =
+            async(Dispatchers.IO) {
+              withTimeoutOrNull(CONTEXT_PREP_TIMEOUT_MS) { repository.buildMemoryContextBlock() }
+                .orEmpty()
+            }
           val skillDeferred =
             async(Dispatchers.IO) {
-              repository.resolveSkillContext(
-                userPrompt = messagePrompt,
-                pinnedSkillId = effectivePinnedSkillId,
-              )
+              withTimeoutOrNull(CONTEXT_PREP_TIMEOUT_MS) {
+                repository.resolveSkillContext(
+                  userPrompt = messagePrompt,
+                  pinnedSkillId = effectivePinnedSkillId,
+                )
+              } ?: ResolvedSkillContext()
             }
           val dbPrepDeferred =
             async(Dispatchers.IO) {
@@ -571,6 +723,7 @@ class ChatViewModel(
           val (firstTurn, withAttachments) = turnAndMessages
           val memoryContext = memoryDeferred.await()
           val skillContext = skillDeferred.await()
+          val prepMs = (System.nanoTime() / 1_000_000L) - prepStartMs
 
           GenerationRequest(
             conversationId = convId,
@@ -588,6 +741,8 @@ class ChatViewModel(
             shouldAutoTitle = firstTurn,
             firstUserPrompt = titleSource,
             includeSuggestedReplies = prefs.showSuggestedReplies,
+            codeModeInstruction = codeModeInstruction,
+            prepMs = prepMs,
           )
         }
 
@@ -621,16 +776,25 @@ class ChatViewModel(
       val lastUserPromptInMemory =
         currentMessages.lastOrNull { it.message.role == MessageEntity.ROLE_USER }?.message?.content
           .orEmpty()
+      val prepStartMs = System.nanoTime() / 1_000_000L
+      val codeModeInstruction =
+        if (_isCodeMode.value) CodeModeHelper.CODE_MODE_SYSTEM_INSTRUCTION else ""
 
       val prepared =
         coroutineScope {
-          val memoryDeferred = async(Dispatchers.IO) { repository.buildMemoryContextBlock() }
+          val memoryDeferred =
+            async(Dispatchers.IO) {
+              withTimeoutOrNull(CONTEXT_PREP_TIMEOUT_MS) { repository.buildMemoryContextBlock() }
+                .orEmpty()
+            }
           val skillDeferred =
             async(Dispatchers.IO) {
-              repository.resolveSkillContext(
-                userPrompt = lastUserPromptInMemory,
-                pinnedSkillId = pinnedSkillId,
-              )
+              withTimeoutOrNull(CONTEXT_PREP_TIMEOUT_MS) {
+                repository.resolveSkillContext(
+                  userPrompt = lastUserPromptInMemory,
+                  pinnedSkillId = pinnedSkillId,
+                )
+              } ?: ResolvedSkillContext()
             }
           val dbPrepDeferred =
             async(Dispatchers.IO) {
@@ -650,6 +814,7 @@ class ChatViewModel(
             updatedHistory.firstOrNull { it.role == MessageEntity.ROLE_USER }?.content
               ?.ifBlank { "Attachment question" }
               .orEmpty()
+          val prepMs = (System.nanoTime() / 1_000_000L) - prepStartMs
 
           GenerationRequest(
             conversationId = conversationId,
@@ -667,6 +832,8 @@ class ChatViewModel(
             shouldAutoTitle = updatedHistory.count { it.role == MessageEntity.ROLE_USER } == 1,
             firstUserPrompt = firstPrompt,
             includeSuggestedReplies = prefs.showSuggestedReplies,
+            codeModeInstruction = codeModeInstruction,
+            prepMs = prepMs,
           )
         }
 
@@ -778,14 +945,24 @@ class ChatViewModel(
     val folders: List<FolderEntity>,
   )
 
+  private data class ComposerExtras(
+    val suggestedReplies: SuggestedRepliesState,
+    val createdSkillBanner: CreatedSkillBannerState?,
+    val isCodeMode: Boolean,
+    val showCodeModeSuggestion: Boolean,
+  )
+
   private data class ComposerMeta(
     val generationMeta: GenerationMetaState,
     val thinkingStatusText: String?,
+    val isTakingLongerThanUsual: Boolean,
     val editingMessageId: String?,
     val pendingAttachments: List<PendingAttachment>,
     val pinnedSkillId: String?,
     val suggestedReplies: SuggestedRepliesState,
     val createdSkillBanner: CreatedSkillBannerState?,
+    val isCodeMode: Boolean,
+    val showCodeModeSuggestion: Boolean,
   )
 
   private data class EngineMeta(
@@ -795,6 +972,7 @@ class ChatViewModel(
   )
 
   private companion object {
+    const val CONTEXT_PREP_TIMEOUT_MS = 3_000L
     val WHITESPACE_REGEX = Regex("\\s+")
   }
 }

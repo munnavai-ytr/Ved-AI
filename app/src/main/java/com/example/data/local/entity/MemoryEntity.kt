@@ -13,7 +13,7 @@ import kotlinx.serialization.Serializable
 @Serializable
 @Entity(
   tableName = "memories",
-  indices = [Index(value = ["updatedAt"])],
+  indices = [Index(value = ["updatedAt"]), Index(value = ["content"])],
 )
 data class MemoryEntity(
   @PrimaryKey val id: String,

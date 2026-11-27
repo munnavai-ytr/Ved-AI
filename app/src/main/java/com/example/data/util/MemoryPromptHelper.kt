@@ -36,6 +36,7 @@ object MemoryPromptHelper {
     leadingInstruction: String = "",
     skillsIndexBlock: String = "",
     activeSkillBlock: String = "",
+    codeModeInstruction: String = "",
   ): String {
     val parts = buildList {
       val trimmedLeading = leadingInstruction.trim()
@@ -45,6 +46,10 @@ object MemoryPromptHelper {
       val trimmedCustom = customSystemPrompt.trim()
       if (trimmedCustom.isNotEmpty()) {
         add(trimmedCustom)
+      }
+      val trimmedCodeMode = codeModeInstruction.trim()
+      if (trimmedCodeMode.isNotEmpty()) {
+        add(trimmedCodeMode)
       }
       add(MEMORY_SAVE_INSTRUCTIONS)
       val trimmedMemory = memoryContextBlock.trim()

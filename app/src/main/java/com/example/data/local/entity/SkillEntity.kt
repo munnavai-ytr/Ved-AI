@@ -14,7 +14,11 @@ import androidx.room.Relation
 @Immutable
 @Entity(
   tableName = "skills",
-  indices = [Index(value = ["updatedAt"])],
+  indices = [
+    Index(value = ["updatedAt"]),
+    Index(value = ["isEnabled", "updatedAt"]),
+    Index(value = ["name"]),
+  ],
 )
 data class SkillEntity(
   @PrimaryKey val id: String,

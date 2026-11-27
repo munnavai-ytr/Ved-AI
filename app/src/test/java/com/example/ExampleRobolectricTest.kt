@@ -10,6 +10,8 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -61,6 +63,9 @@ import com.example.data.util.AttachmentFailureReason
 import com.example.data.util.AttachmentPrepareResult
 import com.example.data.util.AttachmentProcessor
 import com.example.data.util.AttachmentTypes
+import com.example.data.util.AttachmentUploadStatus
+import com.example.data.util.CodeModeHelper
+import com.example.data.util.CodeSyntaxHighlighter
 import com.example.data.util.MemoryPromptHelper
 import com.example.data.util.PendingAttachment
 import com.example.data.util.SkillCreateParseResult
@@ -71,12 +76,19 @@ import com.example.data.util.ThinkingStatusFormatter
 import com.example.service.AiGenerationCoordinator
 import com.example.service.GenerationRequest
 import com.example.service.VedNotifications
+import com.example.ui.components.MarkdownText
 import com.example.ui.screens.MemoryScreen
 import com.example.ui.screens.SkillsScreen
+import com.example.ui.theme.LocalVedColors
 import com.example.ui.viewmodel.MemoryViewModel
 import com.example.ui.viewmodel.SkillsViewModel
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.RandomAccessFile
+import java.net.SocketTimeoutException
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 import kotlinx.serialization.json.Json
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
@@ -225,6 +237,7 @@ class ExampleRobolectricTest {
           VedDatabase.MIGRATION_2_3,
           VedDatabase.MIGRATION_3_4,
           VedDatabase.MIGRATION_4_5,
+          VedDatabase.MIGRATION_5_6,
         )
         .build()
     try {
@@ -470,6 +483,7 @@ class ExampleRobolectricTest {
           VedDatabase.MIGRATION_2_3,
           VedDatabase.MIGRATION_3_4,
           VedDatabase.MIGRATION_4_5,
+          VedDatabase.MIGRATION_5_6,
         )
         .build()
     try {
@@ -991,6 +1005,7 @@ class ExampleRobolectricTest {
             VedDatabase.MIGRATION_2_3,
             VedDatabase.MIGRATION_3_4,
             VedDatabase.MIGRATION_4_5,
+            VedDatabase.MIGRATION_5_6,
           )
           .build()
       try {
@@ -1247,7 +1262,7 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `attachment processor handles audio and video enforces 10MB video cap and serializes gemini inlineData`() =
+  fun `attachment processor handles audio and video enforces 100MB cloud cap and serializes gemini inlineData and fileData`() =
     runTest {
       val context = ApplicationProvider.getApplicationContext<Context>()
       assertTrue(AttachmentProcessor.isAudioFile("audio/mpeg", ""))
@@ -1258,8 +1273,14 @@ class ExampleRobolectricTest {
       val tempDir = File(context.cacheDir, "media_test").apply { mkdirs() }
       val audioFile = File(tempDir, "voice_note.mp3").apply { writeBytes(byteArrayOf(0x49, 0x44, 0x33, 0x03)) }
       val videoFile = File(tempDir, "clip.mp4").apply { writeBytes(byteArrayOf(0x00, 0x00, 0x00, 0x18)) }
+      val largeCloudVideoFile = File(tempDir, "cloud_clip.mp4")
+      RandomAccessFile(largeCloudVideoFile, "rw").use {
+        it.setLength(AttachmentProcessor.SUPABASE_OFFLOAD_THRESHOLD_BYTES + 4096L)
+      }
       val hugeVideoFile = File(tempDir, "too_big.mp4")
-      RandomAccessFile(hugeVideoFile, "rw").use { it.setLength(AttachmentProcessor.MAX_SINGLE_VIDEO_BYTES + 1024L) }
+      RandomAccessFile(hugeVideoFile, "rw").use {
+        it.setLength(AttachmentProcessor.MAX_CLOUD_SINGLE_FILE_BYTES + 1024L)
+      }
 
       try {
         val audioResult = AttachmentProcessor.prepareAttachment(context, Uri.fromFile(audioFile))
@@ -1267,19 +1288,29 @@ class ExampleRobolectricTest {
         val audioPending = (audioResult as AttachmentPrepareResult.Success).attachment
         assertEquals(AttachmentTypes.AUDIO, audioPending.type)
         assertEquals("audio/mpeg", audioPending.mimeType)
+        assertFalse(audioPending.needsCloudUpload)
 
         val videoResult = AttachmentProcessor.prepareAttachment(context, Uri.fromFile(videoFile))
         assertTrue(videoResult is AttachmentPrepareResult.Success)
         val videoPending = (videoResult as AttachmentPrepareResult.Success).attachment
         assertEquals(AttachmentTypes.VIDEO, videoPending.type)
         assertEquals("video/mp4", videoPending.mimeType)
+        assertFalse(videoPending.needsCloudUpload)
+
+        val largeCloudResult =
+          AttachmentProcessor.prepareAttachment(context, Uri.fromFile(largeCloudVideoFile))
+        assertTrue(largeCloudResult is AttachmentPrepareResult.Success)
+        val largeCloudPending = (largeCloudResult as AttachmentPrepareResult.Success).attachment
+        assertEquals(AttachmentTypes.VIDEO, largeCloudPending.type)
+        assertTrue(largeCloudPending.needsCloudUpload)
+        assertEquals(AttachmentUploadStatus.UPLOADING, largeCloudPending.uploadStatus)
 
         val hugeVideoResult =
           AttachmentProcessor.prepareAttachment(context, Uri.fromFile(hugeVideoFile))
         assertTrue(hugeVideoResult is AttachmentPrepareResult.Failure)
         val failure = hugeVideoResult as AttachmentPrepareResult.Failure
         assertEquals(AttachmentFailureReason.PAYLOAD_BUDGET_EXCEEDED, failure.reason)
-        assertTrue(failure.userMessage.contains("10 MB"))
+        assertTrue(failure.userMessage.contains("100 MB"))
 
         val client = StreamingAiClient(OkHttpClient())
         val msg =
@@ -1318,6 +1349,16 @@ class ExampleRobolectricTest {
                       localPath = videoPending.localPath,
                       sizeBytes = videoPending.sizeBytes,
                     ),
+                    MessageAttachmentEntity(
+                      id = largeCloudPending.id,
+                      messageId = msg.id,
+                      type = largeCloudPending.type,
+                      displayName = largeCloudPending.displayName,
+                      mimeType = largeCloudPending.mimeType,
+                      localPath = largeCloudPending.localPath,
+                      sizeBytes = largeCloudPending.sizeBytes,
+                      geminiFileUri = "https://generativelanguage.googleapis.com/v1beta/files/abc123",
+                    ),
                   )
               ),
             binaryBase64ByPath =
@@ -1325,15 +1366,26 @@ class ExampleRobolectricTest {
                 audioPending.localPath to "SUQzAw==",
                 videoPending.localPath to "AAAAGA==",
               ),
+            geminiFileUriByPath =
+              mapOf(
+                largeCloudPending.localPath to
+                  "https://generativelanguage.googleapis.com/v1beta/files/abc123"
+              ),
           )
         val parts =
           JSONObject(Buffer().also { req.body!!.writeTo(it) }.readUtf8())
             .getJSONArray("contents")
             .getJSONObject(0)
             .getJSONArray("parts")
-        assertEquals(3, parts.length())
+        assertEquals(4, parts.length())
         assertEquals("audio/mpeg", parts.getJSONObject(1).getJSONObject("inlineData").getString("mimeType"))
         assertEquals("video/mp4", parts.getJSONObject(2).getJSONObject("inlineData").getString("mimeType"))
+        assertEquals(
+          "https://generativelanguage.googleapis.com/v1beta/files/abc123",
+          parts.getJSONObject(3).getJSONObject("fileData").getString("fileUri"),
+        )
+        assertEquals("video/mp4", parts.getJSONObject(3).getJSONObject("fileData").getString("mimeType"))
+        assertFalse(parts.getJSONObject(3).has("inlineData"))
       } finally {
         tempDir.deleteRecursively()
       }
@@ -1621,6 +1673,7 @@ class ExampleRobolectricTest {
           VedDatabase.MIGRATION_2_3,
           VedDatabase.MIGRATION_3_4,
           VedDatabase.MIGRATION_4_5,
+          VedDatabase.MIGRATION_5_6,
         )
         .build()
     try {
@@ -2521,5 +2574,390 @@ class ExampleRobolectricTest {
     composeTestRule.waitForIdle()
     composeTestRule.onNodeWithTag("send_or_stop_button").performClick()
     assertTrue(sendClicked)
+  }
+
+  @Test
+  fun `migration 5 to 6 adds cloud attachment columns and performance indices`() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val dbName = "ved_mig_5_6_test.db"
+    context.deleteDatabase(dbName)
+
+    val helper =
+      FrameworkSQLiteOpenHelperFactory()
+        .create(
+          SupportSQLiteOpenHelper.Configuration.builder(context)
+            .name(dbName)
+            .callback(
+              object : SupportSQLiteOpenHelper.Callback(5) {
+                override fun onCreate(db: SupportSQLiteDatabase) {
+                  db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `folders` (
+                      `id` TEXT NOT NULL, `name` TEXT NOT NULL, `colorTag` TEXT, `createdAt` INTEGER NOT NULL,
+                      PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                  )
+                  db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `conversations` (
+                      `id` TEXT NOT NULL, `title` TEXT NOT NULL, `provider` TEXT NOT NULL,
+                      `modelId` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL,
+                      `isPinned` INTEGER NOT NULL DEFAULT 0, `folderId` TEXT REFERENCES `folders`(`id`) ON DELETE SET NULL,
+                      `branchedFromConversationId` TEXT, PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                  )
+                  db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_conversations_folderId` ON `conversations` (`folderId`)"
+                  )
+                  db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_conversations_isPinned_updatedAt` ON `conversations` (`isPinned`, `updatedAt`)"
+                  )
+                  db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `messages` (
+                      `id` TEXT NOT NULL, `conversationId` TEXT NOT NULL, `role` TEXT NOT NULL,
+                      `content` TEXT NOT NULL, `modelId` TEXT, `isError` INTEGER NOT NULL,
+                      `createdAt` INTEGER NOT NULL, `imageUri` TEXT, `promptTokens` INTEGER,
+                      `completionTokens` INTEGER, `activeSkillName` TEXT, PRIMARY KEY(`id`),
+                      FOREIGN KEY(`conversationId`) REFERENCES `conversations`(`id`) ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                  )
+                  db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_messages_conversationId_createdAt` ON `messages` (`conversationId`, `createdAt`)"
+                  )
+                  db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `message_attachments` (
+                      `id` TEXT NOT NULL, `messageId` TEXT NOT NULL, `type` TEXT NOT NULL,
+                      `displayName` TEXT NOT NULL, `mimeType` TEXT NOT NULL, `localPath` TEXT NOT NULL,
+                      `sizeBytes` INTEGER NOT NULL, PRIMARY KEY(`id`),
+                      FOREIGN KEY(`messageId`) REFERENCES `messages`(`id`) ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                  )
+                  db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_message_attachments_messageId` ON `message_attachments` (`messageId`)"
+                  )
+                  db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `memories` (
+                      `id` TEXT NOT NULL, `content` TEXT NOT NULL, `category` TEXT NOT NULL,
+                      `source` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL,
+                      PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                  )
+                  db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_memories_updatedAt` ON `memories` (`updatedAt`)"
+                  )
+                  db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `skills` (
+                      `id` TEXT NOT NULL, `name` TEXT NOT NULL, `description` TEXT NOT NULL,
+                      `skillMarkdown` TEXT NOT NULL, `isEnabled` INTEGER NOT NULL, `source` TEXT NOT NULL,
+                      `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                  )
+                  db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_skills_updatedAt` ON `skills` (`updatedAt`)"
+                  )
+                  db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `skill_files` (
+                      `id` TEXT NOT NULL, `skillId` TEXT NOT NULL, `fileName` TEXT NOT NULL,
+                      `content` TEXT NOT NULL, PRIMARY KEY(`id`),
+                      FOREIGN KEY(`skillId`) REFERENCES `skills`(`id`) ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                  )
+                  db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_skill_files_skillId` ON `skill_files` (`skillId`)"
+                  )
+                  db.execSQL(
+                    "INSERT INTO conversations VALUES ('c5', 'V5 Chat', 'gemini', 'gemini-2.5-flash', 100, 100, 0, NULL, NULL)"
+                  )
+                  db.execSQL(
+                    "INSERT INTO messages VALUES ('m5', 'c5', 'user', 'Attach clip', NULL, 0, 101, NULL, NULL, NULL, NULL)"
+                  )
+                  db.execSQL(
+                    "INSERT INTO message_attachments VALUES ('a5', 'm5', 'video', 'clip.mp4', 'video/mp4', '/tmp/clip.mp4', 1024)"
+                  )
+                }
+
+                override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+              }
+            )
+            .build()
+        )
+    helper.writableDatabase.close()
+    helper.close()
+
+    val migratedDb =
+      Room.databaseBuilder(context, VedDatabase::class.java, dbName)
+        .addMigrations(
+          VedDatabase.MIGRATION_1_2,
+          VedDatabase.MIGRATION_2_3,
+          VedDatabase.MIGRATION_3_4,
+          VedDatabase.MIGRATION_4_5,
+          VedDatabase.MIGRATION_5_6,
+        )
+        .build()
+    try {
+      val chatDao = migratedDb.chatDao()
+      val msgWithAtt = chatDao.getMessagesWithAttachmentsSync("c5").first()
+      assertEquals("a5", msgWithAtt.attachments.first().id)
+      assertNull(msgWithAtt.attachments.first().storageUrl)
+      assertNull(msgWithAtt.attachments.first().geminiFileUri)
+
+      chatDao.updateAttachmentUploadState(
+        attachmentId = "a5",
+        uploadStatus = AttachmentUploadStatus.UPLOADED,
+        storageUrl = "uid/att/a5_clip.mp4",
+      )
+      chatDao.updateAttachmentGeminiFileUri(
+        attachmentId = "a5",
+        geminiFileUri = "https://generativelanguage.googleapis.com/v1beta/files/v6file",
+        uploadedAt = 999L,
+      )
+
+      val updated = chatDao.getMessagesWithAttachmentsSync("c5").first().attachments.first()
+      assertEquals(AttachmentUploadStatus.UPLOADED, updated.uploadStatus)
+      assertEquals("uid/att/a5_clip.mp4", updated.storageUrl)
+      assertEquals(
+        "https://generativelanguage.googleapis.com/v1beta/files/v6file",
+        updated.geminiFileUri,
+      )
+      assertEquals(999L, updated.geminiFileUploadedAt)
+    } finally {
+      migratedDb.close()
+      context.deleteDatabase(dbName)
+    }
+  }
+
+  @Test
+  fun `attachment processor extracts zip rejects rar and blocks zip slip traversal`() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val tempDir = File(context.cacheDir, "zip_test").apply { mkdirs() }
+    val validZip = File(tempDir, "project.zip")
+    ZipOutputStream(FileOutputStream(validZip)).use { zos ->
+      zos.putNextEntry(ZipEntry("src/Main.kt"))
+      zos.write("fun main() { println(\"hi\") }".toByteArray())
+      zos.closeEntry()
+
+      zos.putNextEntry(ZipEntry("src/Helper.kt"))
+      zos.write("class Helper { val x = 42 }".toByteArray())
+      zos.closeEntry()
+
+      zos.putNextEntry(ZipEntry("src/Model.kt"))
+      zos.write("data class Model(val id: String)".toByteArray())
+      zos.closeEntry()
+
+      zos.putNextEntry(ZipEntry("README.md"))
+      zos.write("# Project".toByteArray())
+      zos.closeEntry()
+    }
+
+    val rarFile = File(tempDir, "archive.rar").apply { writeBytes(byteArrayOf(0x52, 0x61, 0x72, 0x21)) }
+    val slipZip = File(tempDir, "evil.zip")
+    ZipOutputStream(FileOutputStream(slipZip)).use { zos ->
+      zos.putNextEntry(ZipEntry("../../etc/passwd"))
+      zos.write("evil".toByteArray())
+      zos.closeEntry()
+    }
+
+    try {
+      val zipResult = AttachmentProcessor.prepareAttachment(context, Uri.fromFile(validZip))
+      assertTrue(zipResult is AttachmentPrepareResult.ZipExtracted)
+      val extracted = zipResult as AttachmentPrepareResult.ZipExtracted
+      assertEquals(4, extracted.attachments.size)
+      assertTrue(extracted.isPrimarilyCode)
+      assertTrue(extracted.summaryMessage.contains("Extracted 4 files from project.zip"))
+      assertTrue(extracted.attachments.any { it.displayName == "src/Main.kt" })
+
+      val rarResult = AttachmentProcessor.prepareAttachment(context, Uri.fromFile(rarFile))
+      assertTrue(rarResult is AttachmentPrepareResult.Failure)
+      val rarFailure = rarResult as AttachmentPrepareResult.Failure
+      assertEquals(AttachmentFailureReason.UNSUPPORTED_ARCHIVE, rarFailure.reason)
+      assertTrue(rarFailure.userMessage.contains("Only .zip archives are supported"))
+
+      val slipResult = AttachmentProcessor.prepareAttachment(context, Uri.fromFile(slipZip))
+      assertTrue(slipResult is AttachmentPrepareResult.Failure)
+      assertEquals(
+        AttachmentFailureReason.DECODE_FAILED,
+        (slipResult as AttachmentPrepareResult.Failure).reason,
+      )
+    } finally {
+      tempDir.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun `code mode helper detects code emits omitted file manifest and highlights syntax`() {
+    assertTrue(CodeModeHelper.looksLikeCode("suspend fun fetchUser(id: String): User? { return repo.get(id) }"))
+    assertFalse(CodeModeHelper.looksLikeCode("What is the weather in Dhaka today?"))
+    assertEquals("Untitled.kt", CodeModeHelper.defaultFileNameForLanguage("kotlin"))
+    assertEquals("script.py", CodeModeHelper.defaultFileNameForLanguage("python"))
+    assertEquals("data.json", CodeModeHelper.defaultFileNameForLanguage("json"))
+
+    val files =
+      listOf(
+        "Main.kt" to "fun main() { println(1) }",
+        "Second.kt" to "val big = \"${"a".repeat(200)}\"",
+        "Third.kt" to "val alsoBig = \"${"b".repeat(200)}\"",
+      )
+    val capped =
+      CodeModeHelper.assembleCombinedTextAttachmentsWithCap(
+        baseContent = "Review this code",
+        textAttachments = files,
+        maxTotalChars = 160,
+      )
+    assertTrue(capped.includedNames.contains("Main.kt"))
+    assertTrue(capped.excludedNames.contains("Second.kt"))
+    assertTrue(capped.excludedNames.contains("Third.kt"))
+    assertTrue(capped.combinedText.contains("[Attachment manifest"))
+    assertTrue(capped.combinedText.contains("Omitted (2): Second.kt, Third.kt"))
+
+    var highlightedCount = 0
+    composeTestRule.setContent {
+      VedTheme(themeMode = ThemeMode.DARK) {
+        val syntax = LocalVedColors.current.syntax
+        val annotated =
+          CodeSyntaxHighlighter.highlight(
+            code = "fun greet() = \"hello\" // comment",
+            language = "kotlin",
+            colors = syntax,
+          )
+        highlightedCount = annotated.spanStyles.size
+      }
+    }
+    composeTestRule.waitForIdle()
+    assertTrue(highlightedCount >= 3)
+  }
+
+  @Test
+  fun `streaming ai client converts socket timeout into stalled connection message`() = runTest {
+    val timeoutClient =
+      OkHttpClient.Builder()
+        .addInterceptor(
+          Interceptor { _ -> throw SocketTimeoutException("read timed out") }
+        )
+        .build()
+
+    val streamingClient = StreamingAiClient(timeoutClient)
+    val chunks =
+      streamingClient
+        .streamChat(
+          provider = AiProvider.GEMINI,
+          modelId = "gemini-2.5-flash",
+          apiKey = "test-key",
+          history =
+            listOf(
+              MessageEntity(
+                id = "m-timeout",
+                conversationId = "c-timeout",
+                role = MessageEntity.ROLE_USER,
+                content = "Hello",
+                createdAt = 1L,
+              )
+            ),
+        )
+        .toList()
+
+    assertTrue(chunks.any { it is StreamChunk.Error && it.message == StreamingAiClient.STALLED_CONNECTION_MESSAGE })
+  }
+
+  @Test
+  fun `compose ui displays code mode toggle export copy buttons upload progress and slow notice`() {
+    var codeModeToggled = false
+    var exportedLang = ""
+    var exportedCode = ""
+
+    val uploadingAttachment =
+      PendingAttachment(
+        id = "att-up",
+        type = AttachmentTypes.VIDEO,
+        displayName = "demo.mp4",
+        mimeType = "video/mp4",
+        localPath = "/tmp/demo.mp4",
+        sizeBytes = 20L * 1024L * 1024L,
+        uploadStatus = AttachmentUploadStatus.UPLOADING,
+        uploadProgress = 0.45f,
+        needsCloudUpload = true,
+      )
+    val failedAttachment =
+      PendingAttachment(
+        id = "att-fail",
+        type = AttachmentTypes.ZIP,
+        displayName = "broken.zip",
+        mimeType = "application/zip",
+        localPath = "/tmp/broken.zip",
+        sizeBytes = 1024L,
+        uploadStatus = AttachmentUploadStatus.FAILED,
+        needsCloudUpload = true,
+      )
+
+    composeTestRule.setContent {
+      VedTheme(themeMode = ThemeMode.DARK) {
+        LazyColumn(modifier = Modifier.testTag("test_scroll_list")) {
+          item {
+            ChatMessageItem(
+              message =
+                MessageEntity(
+                  id = "m-wait",
+                  conversationId = "c-ui",
+                  role = MessageEntity.ROLE_ASSISTANT,
+                  content = "",
+                  modelId = "gemini-2.5-flash",
+                  createdAt = 1L,
+                ),
+              displayContent = "",
+              isStreaming = true,
+              isTakingLonger = true,
+              isLastAssistantMessage = true,
+              onRegenerate = {},
+            )
+          }
+          item {
+            MarkdownText(
+              markdown = "```kotlin\nfun hello() = 42\n```",
+              onExportCode = { lang, code ->
+                exportedLang = lang
+                exportedCode = code
+              },
+            )
+          }
+          item {
+            ChatInputBar(
+              text = "",
+              onTextChange = {},
+              isGenerating = false,
+              onSend = {},
+              onStop = {},
+              pendingAttachments = listOf(uploadingAttachment, failedAttachment),
+              isCodeMode = true,
+              onToggleCodeMode = { codeModeToggled = true },
+            )
+          }
+        }
+      }
+    }
+
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("thinking_slow_notice").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("copy_code_block_button").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("export_code_block_button").performClick()
+    assertEquals("kotlin", exportedLang)
+    assertTrue(exportedCode.contains("fun hello() = 42"))
+
+    composeTestRule.onNodeWithTag("test_scroll_list").performScrollToNode(hasTestTag("code_mode_toggle"))
+    composeTestRule.onNodeWithTag("code_mode_active_banner").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("upload_progress_att-up").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("retry_attachment_att-fail").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("code_mode_toggle").performClick()
+    assertTrue(codeModeToggled)
   }
 }
