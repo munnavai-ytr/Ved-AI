@@ -70,6 +70,8 @@ class StreamingAiClient(
     textContentByPath: Map<String, String> = emptyMap(),
     geminiFileUriByPath: Map<String, String> = emptyMap(),
     codeModeInstruction: String = "",
+    webSearchInstruction: String = "",
+    codeExecutionInstruction: String = "",
     prepMs: Long = 0L,
   ): Flow<StreamChunk> = callbackFlow {
     val activeCall = AtomicReference<okhttp3.Call?>(null)
@@ -122,6 +124,8 @@ class StreamingAiClient(
                   textContentByPath = textContentByPath,
                   geminiFileUriByPath = geminiFileUriByPath,
                   codeModeInstruction = codeModeInstruction,
+                  webSearchInstruction = webSearchInstruction,
+                  codeExecutionInstruction = codeExecutionInstruction,
                 )
               AiProvider.OPENROUTER ->
                 buildOpenRouterRequest(
@@ -137,6 +141,8 @@ class StreamingAiClient(
                   attachmentsByMessageId = attachmentsByMessageId,
                   textContentByPath = textContentByPath,
                   codeModeInstruction = codeModeInstruction,
+                  webSearchInstruction = webSearchInstruction,
+                  codeExecutionInstruction = codeExecutionInstruction,
                 )
             }
 
@@ -471,6 +477,8 @@ class StreamingAiClient(
     textContentByPath: Map<String, String> = emptyMap(),
     geminiFileUriByPath: Map<String, String> = emptyMap(),
     codeModeInstruction: String = "",
+    webSearchInstruction: String = "",
+    codeExecutionInstruction: String = "",
   ): Request {
     val action = if (stream) "streamGenerateContent?alt=sse" else "generateContent"
     val url = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:$action"
@@ -553,6 +561,8 @@ class StreamingAiClient(
         skillsIndexBlock = skillsIndexBlock,
         activeSkillBlock = activeSkillBlock,
         codeModeInstruction = codeModeInstruction,
+        webSearchInstruction = webSearchInstruction,
+        codeExecutionInstruction = codeExecutionInstruction,
         includeAccuracyAndMemory = includeAccuracyAndMemory,
       )
     if (finalSystemInstruction.isNotEmpty()) {
@@ -592,6 +602,8 @@ class StreamingAiClient(
     attachmentsByMessageId: Map<String, List<MessageAttachmentEntity>> = emptyMap(),
     textContentByPath: Map<String, String> = emptyMap(),
     codeModeInstruction: String = "",
+    webSearchInstruction: String = "",
+    codeExecutionInstruction: String = "",
   ): Request {
     val messagesArray = JSONArray()
     val finalSystemInstruction =
@@ -601,6 +613,8 @@ class StreamingAiClient(
         skillsIndexBlock = skillsIndexBlock,
         activeSkillBlock = activeSkillBlock,
         codeModeInstruction = codeModeInstruction,
+        webSearchInstruction = webSearchInstruction,
+        codeExecutionInstruction = codeExecutionInstruction,
         includeAccuracyAndMemory = includeAccuracyAndMemory,
       )
     if (finalSystemInstruction.isNotEmpty()) {
@@ -664,6 +678,8 @@ class StreamingAiClient(
     skillsIndexBlock: String,
     activeSkillBlock: String,
     codeModeInstruction: String,
+    webSearchInstruction: String,
+    codeExecutionInstruction: String,
     includeAccuracyAndMemory: Boolean,
   ): String {
     return if (includeAccuracyAndMemory) {
@@ -674,6 +690,8 @@ class StreamingAiClient(
         skillsIndexBlock = skillsIndexBlock,
         activeSkillBlock = activeSkillBlock,
         codeModeInstruction = codeModeInstruction,
+        webSearchInstruction = webSearchInstruction,
+        codeExecutionInstruction = codeExecutionInstruction,
       )
     } else {
       customSystemPrompt.trim()

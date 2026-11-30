@@ -11,11 +11,13 @@ import com.example.data.local.entity.SkillEntity
 import com.example.data.model.AiProvider
 import com.example.data.remote.StreamChunk
 import com.example.data.repository.ChatRepository
+import com.example.data.repository.CodeExecutionRecord
 import com.example.data.util.ExtractedMemory
 import com.example.data.util.MemoryPromptHelper
 import com.example.data.util.SkillCreateParseResult
 import com.example.data.util.SkillCreatorHelper
 import com.example.data.util.ThinkingStatusFormatter
+import com.example.data.util.ToolPromptHelper
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -55,6 +57,14 @@ data class CreatedSkillBannerState(
   val skillName: String,
 )
 
+sealed interface ToolNoticeEvent {
+  data class Message(val message: String) : ToolNoticeEvent
+
+  data class SandboxError(val conversationId: String, val message: String) : ToolNoticeEvent
+
+  data object ShowSandboxDisclaimer : ToolNoticeEvent
+}
+
 data class GenerationRequest(
   val conversationId: String,
   val conversationTitle: String,
@@ -72,6 +82,9 @@ data class GenerationRequest(
   val firstUserPrompt: String,
   val includeSuggestedReplies: Boolean = true,
   val codeModeInstruction: String = "",
+  val webSearchEnabled: Boolean = false,
+  val codeExecutionEnabled: Boolean = false,
+  val activeSandboxId: String? = null,
   val prepMs: Long = 0L,
 )
 
@@ -81,9 +94,7 @@ private sealed interface ThrottledStreamEvent {
   data class Progress(val accumulatedText: String) : ThrottledStreamEvent
 
   data class Completed(
-    val finalText: String,
-    val extractedMemories: List<ExtractedMemory>,
-    val skillCreateResult: SkillCreateParseResult,
+    val rawText: String,
     val promptTokens: Int?,
     val completionTokens: Int?,
   ) : ThrottledStreamEvent
@@ -91,13 +102,24 @@ private sealed interface ThrottledStreamEvent {
   data class Error(val partialText: String, val message: String) : ThrottledStreamEvent
 }
 
+private sealed interface PassOutcome {
+  data class Completed(
+    val rawText: String,
+    val promptTokens: Int?,
+    val completionTokens: Int?,
+  ) : PassOutcome
+
+  data class Error(
+    val partialText: String,
+    val message: String,
+  ) : PassOutcome
+}
+
 /**
  * Application-scoped coordinator owning background AI streaming state and lifecycle so responses
  * keep streaming cleanly if the user backgrounds the app or locks the screen, while still driving
- * 48ms-throttled foreground UI updates via [streamingText].
- *
- * Security note: API keys are NEVER passed through Intents; they are resolved lazily inside the
- * app process from encrypted storage via [ChatRepository.getEffectiveKey].
+ * 32ms-throttled foreground UI updates via [streamingText] and orchestrating two-pass Web Search
+ * and E2B Cloud Sandbox Code Execution without duplicating messages in Room.
  */
 class AiGenerationCoordinator(
   private val appContext: Context,
@@ -127,6 +149,9 @@ class AiGenerationCoordinator(
   private val _skillCreationError = MutableSharedFlow<String>(extraBufferCapacity = 4)
   val skillCreationError: SharedFlow<String> = _skillCreationError.asSharedFlow()
 
+  private val _toolNotice = MutableSharedFlow<ToolNoticeEvent>(extraBufferCapacity = 8)
+  val toolNotice: SharedFlow<ToolNoticeEvent> = _toolNotice.asSharedFlow()
+
   @Volatile private var activeJob: Job? = null
   @Volatile private var pendingRunData: ActiveRunData? = null
   @Volatile private var latestPartialText: String = ""
@@ -149,11 +174,6 @@ class AiGenerationCoordinator(
     serviceCallbacks = callbacks
   }
 
-  /**
-   * Inserts the assistant placeholder, marks state as generating, immediately starts the HTTP
-   * streaming run so connection establishment does not wait on Service IPC, and starts
-   * [AiGenerationService] for background persistence.
-   */
   suspend fun startGeneration(request: GenerationRequest) {
     cancelInternal(savePartial = false)
     clearSuggestedReplies()
@@ -179,7 +199,6 @@ class AiGenerationCoordinator(
       )
     pendingRunData = ActiveRunData(request = request, placeholderMessageId = placeholder.id)
 
-    // Begin socket connection immediately without waiting for Service.onStartCommand IPC latency.
     executeActiveRunIfNeeded()
 
     try {
@@ -224,271 +243,311 @@ class AiGenerationCoordinator(
             return@launch
           }
 
-          val buffer = StringBuilder(512)
-          var lastEmitTimeMs = 0L
-          val thinkingBuffer = StringBuilder(256)
-          var lastThinkingEmitTimeMs = 0L
-          var hasAnswerStarted = false
-          val slowNoticeJob =
-            launch {
-              delay(SLOW_NOTICE_THRESHOLD_MS)
-              if (!hasAnswerStarted) {
-                _isTakingLongerThanUsual.value = true
-              }
-            }
           val isSkillCreatorActive =
             req.activeSkillId == SkillEntity.SYSTEM_SKILL_CREATOR_ID ||
               req.activeSkillName == SkillCreatorHelper.SYSTEM_SKILL_CREATOR_NAME
+          val canSearchWeb = req.webSearchEnabled && repository.hasAnySearchKey()
+          val canRunCode =
+            req.codeExecutionEnabled &&
+              req.codeModeInstruction.isNotBlank() &&
+              repository.hasE2bKey()
 
-          try {
-            repository
-              .streamResponse(
-                provider = req.provider,
-                modelId = req.modelId,
-                apiKey = apiKey,
-                history = req.history,
-                systemPrompt = req.systemPrompt,
-                memoryContext = req.memoryContext,
-                skillsIndexBlock = req.skillsIndexBlock,
-                activeSkillBlock = req.activeSkillBlock,
-                attachmentsByMessageId = req.attachmentsByMessageId,
-                codeModeInstruction = req.codeModeInstruction,
-                prepMs = req.prepMs,
-              )
-              .transform { chunk ->
-                when (chunk) {
-                  is StreamChunk.Thinking -> {
-                    if (!hasAnswerStarted) {
-                      thinkingBuffer.append(chunk.text)
-                      val now = System.currentTimeMillis()
-                      if (
-                        lastThinkingEmitTimeMs == 0L ||
-                          now - lastThinkingEmitTimeMs >= STREAM_EMIT_INTERVAL_MS
-                      ) {
-                        val status = ThinkingStatusFormatter.formatStatus(thinkingBuffer.toString())
-                        if (status != null) {
-                          lastThinkingEmitTimeMs = now
-                          emit(ThrottledStreamEvent.Thinking(status))
-                        }
-                      }
-                    }
-                  }
-                  is StreamChunk.Delta -> {
-                    if (!hasAnswerStarted && chunk.text.isNotEmpty()) {
-                      hasAnswerStarted = true
-                      slowNoticeJob.cancel()
-                      _isTakingLongerThanUsual.value = false
-                      emit(ThrottledStreamEvent.Thinking(null))
-                    }
-                  buffer.append(chunk.text)
-                  val now = System.currentTimeMillis()
-                  if (now - lastEmitTimeMs >= STREAM_EMIT_INTERVAL_MS) {
-                    val snapshot = buffer.toString()
-                    latestPartialText = snapshot
-                    lastEmitTimeMs = now
-                    val visibleText =
-                      if (isSkillCreatorActive) {
-                        SkillCreatorHelper.stripStreamingSkillCreatorTags(
-                          MemoryPromptHelper.stripStreamingTags(snapshot)
-                        )
-                      } else {
-                        MemoryPromptHelper.stripStreamingTags(snapshot)
-                      }
-                    emit(ThrottledStreamEvent.Progress(visibleText))
-                  }
-                }
-                is StreamChunk.Completed -> {
-                  val parsedMemories = MemoryPromptHelper.extractAndStripMemories(buffer.toString())
-                  val skillCreateResult =
-                    if (isSkillCreatorActive || parsedMemories.cleanText.contains("[SKILL_CREATE]")) {
-                      SkillCreatorHelper.extractAndStripSkillCreate(parsedMemories.cleanText)
-                    } else {
-                      SkillCreateParseResult.NotPresent(parsedMemories.cleanText)
-                    }
-                  val finalCleanText =
-                    when (skillCreateResult) {
-                      is SkillCreateParseResult.NotPresent -> skillCreateResult.cleanText
-                      is SkillCreateParseResult.Created -> skillCreateResult.cleanText
-                      is SkillCreateParseResult.Malformed -> skillCreateResult.cleanText
-                    }
-                  latestPartialText = finalCleanText
-                  emit(
-                    ThrottledStreamEvent.Completed(
-                      finalText = finalCleanText,
-                      extractedMemories = parsedMemories.extractedMemories,
-                      skillCreateResult = skillCreateResult,
-                      promptTokens = chunk.promptTokens,
-                      completionTokens = chunk.completionTokens,
-                    )
-                  )
-                }
-                is StreamChunk.Error -> {
-                  val strippedMem = MemoryPromptHelper.stripStreamingTags(buffer.toString())
-                  val partial =
-                    if (isSkillCreatorActive) {
-                      SkillCreatorHelper.stripStreamingSkillCreatorTags(strippedMem).trim()
-                    } else {
-                      strippedMem.trim()
-                    }
-                  latestPartialText = partial
-                  emit(ThrottledStreamEvent.Error(partial, chunk.message))
-                }
+          val pass1Outcome =
+            runStreamingPass(
+              req = req,
+              apiKey = apiKey,
+              history = req.history,
+              isSkillCreatorActive = isSkillCreatorActive,
+              webSearchInstruction =
+                if (canSearchWeb) ToolPromptHelper.WEB_SEARCH_SYSTEM_INSTRUCTION else "",
+              codeExecutionInstruction =
+                if (canRunCode) ToolPromptHelper.CODE_EXECUTION_SYSTEM_INSTRUCTION else "",
+            )
+
+          var finalOutcome = pass1Outcome
+          var usedWebSearch = false
+          var usedCodeExecution = false
+          var webSearchSourcesJson: String? = null
+          var codeExecutionJson: String? = null
+
+          if (pass1Outcome is PassOutcome.Completed) {
+            val webSearchQuery =
+              if (canSearchWeb) ToolPromptHelper.parseSoleWebSearchTag(pass1Outcome.rawText)
+              else null
+            val runCodeTag =
+              if (webSearchQuery == null && canRunCode) {
+                ToolPromptHelper.parseSoleRunCodeTag(pass1Outcome.rawText)
+              } else {
+                null
               }
-            }
-            .flowOn(Dispatchers.Default)
-            .collect { event ->
-              when (event) {
-                is ThrottledStreamEvent.Thinking -> {
-                  _thinkingStatus.value = event.statusText
-                }
-                is ThrottledStreamEvent.Progress -> {
-                  _thinkingStatus.value = null
-                  _streamingText.value = event.accumulatedText
-                }
-                is ThrottledStreamEvent.Completed -> {
-                  _thinkingStatus.value = null
-                  var createdSkillSavedName: String? = null
-                  var skillCreationFailed = false
 
-                  when (val skillRes = event.skillCreateResult) {
-                    is SkillCreateParseResult.Created -> {
-                      val savedResult =
-                        runCatching {
-                          repository.createSkillFromConversation(
-                            name = skillRes.name,
-                            description = skillRes.description,
-                            skillMarkdown = skillRes.skillMarkdown,
-                            files = skillRes.files,
-                          )
-                        }
-                      savedResult
-                        .onSuccess { createdSkill ->
-                          createdSkillSavedName = createdSkill.name
-                          _createdSkillBanner.value =
-                            CreatedSkillBannerState(
-                              conversationId = req.conversationId,
-                              messageId = placeholderId,
-                              skillId = createdSkill.id,
-                              skillName = createdSkill.name,
-                            )
-                        }
-                        .onFailure {
-                          skillCreationFailed = true
-                          _skillCreationError.tryEmit(SKILL_CREATION_FALLBACK_ERROR)
-                        }
+            if (webSearchQuery != null) {
+              latestPartialText = ""
+              _streamingText.value = ""
+              _thinkingStatus.value = "Searching the web…"
+
+              val searchResult = repository.searchWeb(webSearchQuery)
+              val toolContextForModel =
+                searchResult.fold(
+                  onSuccess = { results ->
+                    usedWebSearch = true
+                    webSearchSourcesJson = ToolPromptHelper.encodeWebSearchSources(results)
+                    ToolPromptHelper.formatWebSearchResultsForModel(webSearchQuery, results)
+                  },
+                  onFailure = { err ->
+                    val reason = err.message ?: "Unknown search error"
+                    _toolNotice.tryEmit(ToolNoticeEvent.Message("Web search failed: $reason"))
+                    ToolPromptHelper.formatWebSearchFailureForModel(webSearchQuery, reason)
+                  },
+                )
+
+              val pass2History =
+                buildToolFollowUpHistory(
+                  baseHistory = req.history,
+                  conversationId = req.conversationId,
+                  assistantTagText = pass1Outcome.rawText,
+                  toolResultText = toolContextForModel,
+                )
+
+              finalOutcome =
+                runStreamingPass(
+                  req = req,
+                  apiKey = apiKey,
+                  history = pass2History,
+                  isSkillCreatorActive = isSkillCreatorActive,
+                  webSearchInstruction = "",
+                  codeExecutionInstruction = "",
+                )
+            } else if (runCodeTag != null) {
+              latestPartialText = ""
+              _streamingText.value = ""
+              if (!repository.wasCodeExecutionDisclaimerShown()) {
+                _toolNotice.tryEmit(ToolNoticeEvent.ShowSandboxDisclaimer)
+                repository.markCodeExecutionDisclaimerShown()
+              }
+              _thinkingStatus.value = ToolPromptHelper.runningStatusLabel(runCodeTag.language)
+
+              val execResult =
+                repository.executeCodeInSandbox(
+                  conversationId = req.conversationId,
+                  sessionId = req.activeSandboxId,
+                  language = runCodeTag.language,
+                  code = runCodeTag.code,
+                )
+
+              val toolContextForModel =
+                execResult.fold(
+                  onSuccess = { exec ->
+                    usedCodeExecution = true
+                    codeExecutionJson =
+                      ToolPromptHelper.encodeCodeExecutionRecord(
+                        CodeExecutionRecord(
+                          language = runCodeTag.language,
+                          code = runCodeTag.code,
+                          stdout = exec.stdout,
+                          stderr = exec.stderr,
+                          exitCode = exec.exitCode,
+                          sandboxId = exec.sandboxId,
+                        )
+                      )
+                    ToolPromptHelper.formatCodeExecutionForModel(runCodeTag.language, exec)
+                  },
+                  onFailure = { err ->
+                    val reason = err.message ?: "Code execution error"
+                    _toolNotice.tryEmit(
+                      ToolNoticeEvent.SandboxError(req.conversationId, reason)
+                    )
+                    ToolPromptHelper.formatCodeExecutionFailureForModel(runCodeTag.language, reason)
+                  },
+                )
+
+              val pass2History =
+                buildToolFollowUpHistory(
+                  baseHistory = req.history,
+                  conversationId = req.conversationId,
+                  assistantTagText = pass1Outcome.rawText,
+                  toolResultText = toolContextForModel,
+                )
+
+              finalOutcome =
+                runStreamingPass(
+                  req = req,
+                  apiKey = apiKey,
+                  history = pass2History,
+                  isSkillCreatorActive = isSkillCreatorActive,
+                  webSearchInstruction = "",
+                  codeExecutionInstruction = "",
+                )
+            }
+          }
+
+          when (finalOutcome) {
+            is PassOutcome.Completed -> {
+              _thinkingStatus.value = null
+              val parsedMemories = MemoryPromptHelper.extractAndStripMemories(finalOutcome.rawText)
+              val skillCreateResult =
+                if (isSkillCreatorActive || parsedMemories.cleanText.contains("[SKILL_CREATE]")) {
+                  SkillCreatorHelper.extractAndStripSkillCreate(parsedMemories.cleanText)
+                } else {
+                  SkillCreateParseResult.NotPresent(parsedMemories.cleanText)
+                }
+              val cleanText =
+                when (skillCreateResult) {
+                  is SkillCreateParseResult.NotPresent -> skillCreateResult.cleanText
+                  is SkillCreateParseResult.Created -> skillCreateResult.cleanText
+                  is SkillCreateParseResult.Malformed -> skillCreateResult.cleanText
+                }
+
+              var createdSkillSavedName: String? = null
+              var skillCreationFailed = false
+
+              when (skillCreateResult) {
+                is SkillCreateParseResult.Created -> {
+                  val savedResult =
+                    runCatching {
+                      repository.createSkillFromConversation(
+                        name = skillCreateResult.name,
+                        description = skillCreateResult.description,
+                        skillMarkdown = skillCreateResult.skillMarkdown,
+                        files = skillCreateResult.files,
+                      )
                     }
-                    is SkillCreateParseResult.Malformed -> {
+                  savedResult
+                    .onSuccess { createdSkill ->
+                      createdSkillSavedName = createdSkill.name
+                      _createdSkillBanner.value =
+                        CreatedSkillBannerState(
+                          conversationId = req.conversationId,
+                          messageId = placeholderId,
+                          skillId = createdSkill.id,
+                          skillName = createdSkill.name,
+                        )
+                    }
+                    .onFailure {
                       skillCreationFailed = true
                       _skillCreationError.tryEmit(SKILL_CREATION_FALLBACK_ERROR)
                     }
-                    is SkillCreateParseResult.NotPresent -> Unit
-                  }
-
-                  val finalText =
-                    when {
-                      event.finalText.isNotEmpty() -> event.finalText
-                      createdSkillSavedName != null -> "Saved skill \"$createdSkillSavedName\"."
-                      skillCreationFailed ->
-                        "I couldn't save the skill automatically, but you can still create it manually in Settings → Skills."
-                      else -> ""
-                    }
-                  _streamingText.value = finalText
-
-                  if (finalText.isNotEmpty()) {
-                    repository.updateAssistantMessage(
-                      messageId = placeholderId,
-                      conversationId = req.conversationId,
-                      content = finalText,
-                      isError = false,
-                      promptTokens = event.promptTokens,
-                      completionTokens = event.completionTokens,
-                      activeSkillName = req.activeSkillName,
-                    )
-                    if (req.shouldAutoTitle && req.firstUserPrompt.isNotBlank()) {
-                      launchAutoTitle(
-                        conversationId = req.conversationId,
-                        provider = req.provider,
-                        modelId = req.modelId,
-                        apiKey = apiKey,
-                        userPrompt = req.firstUserPrompt,
-                        assistantReply = finalText,
-                        systemPrompt = req.systemPrompt,
-                      )
-                    }
-                    if (req.includeSuggestedReplies) {
-                      launchSuggestedReplies(
-                        runToken = latestRunToken,
-                        conversationId = req.conversationId,
-                        messageId = placeholderId,
-                        provider = req.provider,
-                        modelId = req.modelId,
-                        apiKey = apiKey,
-                        historyWithReply =
-                          req.history +
-                            MessageEntity(
-                              id = placeholderId,
-                              conversationId = req.conversationId,
-                              role = MessageEntity.ROLE_ASSISTANT,
-                              content = finalText,
-                              modelId = req.modelId,
-                              createdAt = System.currentTimeMillis(),
-                            ),
-                      )
-                    }
-                  } else if (event.extractedMemories.isNotEmpty()) {
-                    repository.updateAssistantMessage(
-                      messageId = placeholderId,
-                      conversationId = req.conversationId,
-                      content = "Remembered.",
-                      isError = false,
-                      promptTokens = event.promptTokens,
-                      completionTokens = event.completionTokens,
-                      activeSkillName = req.activeSkillName,
-                    )
-                  } else {
-                    finishedWithError = true
-                    repository.updateAssistantMessage(
-                      messageId = placeholderId,
-                      conversationId = req.conversationId,
-                      content = "No response was returned by ${req.provider.displayName}.",
-                      isError = true,
-                      activeSkillName = req.activeSkillName,
-                    )
-                  }
-
-                  if (event.extractedMemories.isNotEmpty()) {
-                    for (mem in event.extractedMemories) {
-                      repository.addMemory(
-                        content = mem.content,
-                        category = mem.category,
-                        source = MemoryEntity.SOURCE_AI,
-                      )
-                    }
-                  }
-                  finishedNaturally = true
                 }
-                is ThrottledStreamEvent.Error -> {
-                  _thinkingStatus.value = null
-                  finishedWithError = event.partialText.isEmpty()
-                  val textToSave =
-                    if (event.partialText.isNotEmpty()) {
-                      "${event.partialText}\n\n_${event.message}_"
-                    } else {
-                      event.message
-                    }
-                  repository.updateAssistantMessage(
-                    messageId = placeholderId,
+                is SkillCreateParseResult.Malformed -> {
+                  skillCreationFailed = true
+                  _skillCreationError.tryEmit(SKILL_CREATION_FALLBACK_ERROR)
+                }
+                is SkillCreateParseResult.NotPresent -> Unit
+              }
+
+              val finalText =
+                when {
+                  cleanText.isNotEmpty() -> cleanText
+                  createdSkillSavedName != null -> "Saved skill \"$createdSkillSavedName\"."
+                  skillCreationFailed ->
+                    "I couldn't save the skill automatically, but you can still create it manually in Settings → Skills."
+                  else -> ""
+                }
+              _streamingText.value = finalText
+
+              if (finalText.isNotEmpty()) {
+                repository.updateAssistantMessage(
+                  messageId = placeholderId,
+                  conversationId = req.conversationId,
+                  content = finalText,
+                  isError = false,
+                  promptTokens = finalOutcome.promptTokens,
+                  completionTokens = finalOutcome.completionTokens,
+                  activeSkillName = req.activeSkillName,
+                  usedWebSearch = usedWebSearch,
+                  usedCodeExecution = usedCodeExecution,
+                  webSearchSourcesJson = webSearchSourcesJson,
+                  codeExecutionJson = codeExecutionJson,
+                )
+                if (req.shouldAutoTitle && req.firstUserPrompt.isNotBlank()) {
+                  launchAutoTitle(
                     conversationId = req.conversationId,
-                    content = textToSave,
-                    isError = event.partialText.isEmpty(),
-                    activeSkillName = req.activeSkillName,
+                    provider = req.provider,
+                    modelId = req.modelId,
+                    apiKey = apiKey,
+                    userPrompt = req.firstUserPrompt,
+                    assistantReply = finalText,
+                    systemPrompt = req.systemPrompt,
                   )
-                  finishedNaturally = true
+                }
+                if (req.includeSuggestedReplies) {
+                  launchSuggestedReplies(
+                    runToken = latestRunToken,
+                    conversationId = req.conversationId,
+                    messageId = placeholderId,
+                    provider = req.provider,
+                    modelId = req.modelId,
+                    apiKey = apiKey,
+                    historyWithReply =
+                      req.history +
+                        MessageEntity(
+                          id = placeholderId,
+                          conversationId = req.conversationId,
+                          role = MessageEntity.ROLE_ASSISTANT,
+                          content = finalText,
+                          modelId = req.modelId,
+                          createdAt = System.currentTimeMillis(),
+                        ),
+                  )
+                }
+              } else if (parsedMemories.extractedMemories.isNotEmpty()) {
+                repository.updateAssistantMessage(
+                  messageId = placeholderId,
+                  conversationId = req.conversationId,
+                  content = "Remembered.",
+                  isError = false,
+                  promptTokens = finalOutcome.promptTokens,
+                  completionTokens = finalOutcome.completionTokens,
+                  activeSkillName = req.activeSkillName,
+                  usedWebSearch = usedWebSearch,
+                  usedCodeExecution = usedCodeExecution,
+                  webSearchSourcesJson = webSearchSourcesJson,
+                  codeExecutionJson = codeExecutionJson,
+                )
+              } else {
+                finishedWithError = true
+                repository.updateAssistantMessage(
+                  messageId = placeholderId,
+                  conversationId = req.conversationId,
+                  content = "No response was returned by ${req.provider.displayName}.",
+                  isError = true,
+                  activeSkillName = req.activeSkillName,
+                )
+              }
+
+              if (parsedMemories.extractedMemories.isNotEmpty()) {
+                for (mem in parsedMemories.extractedMemories) {
+                  repository.addMemory(
+                    content = mem.content,
+                    category = mem.category,
+                    source = MemoryEntity.SOURCE_AI,
+                  )
                 }
               }
+              finishedNaturally = true
             }
-          } finally {
-            slowNoticeJob.cancel()
+            is PassOutcome.Error -> {
+              _thinkingStatus.value = null
+              finishedWithError = finalOutcome.partialText.isEmpty()
+              val textToSave =
+                if (finalOutcome.partialText.isNotEmpty()) {
+                  "${finalOutcome.partialText}\n\n_${finalOutcome.message}_"
+                } else {
+                  finalOutcome.message
+                }
+              repository.updateAssistantMessage(
+                messageId = placeholderId,
+                conversationId = req.conversationId,
+                content = textToSave,
+                isError = finalOutcome.partialText.isEmpty(),
+                activeSkillName = req.activeSkillName,
+                usedWebSearch = usedWebSearch,
+                usedCodeExecution = usedCodeExecution,
+                webSearchSourcesJson = webSearchSourcesJson,
+                codeExecutionJson = codeExecutionJson,
+              )
+              finishedNaturally = true
+            }
           }
         } catch (ce: CancellationException) {
           throw ce
@@ -526,6 +585,167 @@ class AiGenerationCoordinator(
       }
   }
 
+  private suspend fun runStreamingPass(
+    req: GenerationRequest,
+    apiKey: String,
+    history: List<MessageEntity>,
+    isSkillCreatorActive: Boolean,
+    webSearchInstruction: String,
+    codeExecutionInstruction: String,
+  ): PassOutcome {
+    val buffer = StringBuilder(512)
+    var lastEmitTimeMs = 0L
+    val thinkingBuffer = StringBuilder(256)
+    var lastThinkingEmitTimeMs = 0L
+    var hasAnswerStarted = false
+    var outcome: PassOutcome = PassOutcome.Completed("", null, null)
+
+    val slowNoticeJob =
+      scope.launch {
+        delay(SLOW_NOTICE_THRESHOLD_MS)
+        if (!hasAnswerStarted) {
+          _isTakingLongerThanUsual.value = true
+        }
+      }
+
+    try {
+      repository
+        .streamResponse(
+          provider = req.provider,
+          modelId = req.modelId,
+          apiKey = apiKey,
+          history = history,
+          systemPrompt = req.systemPrompt,
+          memoryContext = req.memoryContext,
+          skillsIndexBlock = req.skillsIndexBlock,
+          activeSkillBlock = req.activeSkillBlock,
+          attachmentsByMessageId = req.attachmentsByMessageId,
+          codeModeInstruction = req.codeModeInstruction,
+          webSearchInstruction = webSearchInstruction,
+          codeExecutionInstruction = codeExecutionInstruction,
+          prepMs = req.prepMs,
+        )
+        .transform { chunk ->
+          when (chunk) {
+            is StreamChunk.Thinking -> {
+              if (!hasAnswerStarted) {
+                thinkingBuffer.append(chunk.text)
+                val now = System.currentTimeMillis()
+                if (
+                  lastThinkingEmitTimeMs == 0L ||
+                    now - lastThinkingEmitTimeMs >= STREAM_EMIT_INTERVAL_MS
+                ) {
+                  val status = ThinkingStatusFormatter.formatStatus(thinkingBuffer.toString())
+                  if (status != null) {
+                    lastThinkingEmitTimeMs = now
+                    emit(ThrottledStreamEvent.Thinking(status))
+                  }
+                }
+              }
+            }
+            is StreamChunk.Delta -> {
+              buffer.append(chunk.text)
+              val snapshot = buffer.toString()
+              val visibleText = sanitizeStreamingVisibleText(snapshot, isSkillCreatorActive)
+              if (!hasAnswerStarted && visibleText.isNotEmpty()) {
+                hasAnswerStarted = true
+                slowNoticeJob.cancel()
+                _isTakingLongerThanUsual.value = false
+                emit(ThrottledStreamEvent.Thinking(null))
+              }
+              val now = System.currentTimeMillis()
+              if (now - lastEmitTimeMs >= STREAM_EMIT_INTERVAL_MS) {
+                latestPartialText = visibleText
+                lastEmitTimeMs = now
+                emit(ThrottledStreamEvent.Progress(visibleText))
+              }
+            }
+            is StreamChunk.Completed -> {
+              emit(
+                ThrottledStreamEvent.Completed(
+                  rawText = buffer.toString(),
+                  promptTokens = chunk.promptTokens,
+                  completionTokens = chunk.completionTokens,
+                )
+              )
+            }
+            is StreamChunk.Error -> {
+              val partial = sanitizeStreamingVisibleText(buffer.toString(), isSkillCreatorActive).trim()
+              latestPartialText = partial
+              emit(ThrottledStreamEvent.Error(partial, chunk.message))
+            }
+          }
+        }
+        .flowOn(Dispatchers.Default)
+        .collect { event ->
+          when (event) {
+            is ThrottledStreamEvent.Thinking -> {
+              _thinkingStatus.value = event.statusText
+            }
+            is ThrottledStreamEvent.Progress -> {
+              if (event.accumulatedText.isNotEmpty()) {
+                _thinkingStatus.value = null
+              }
+              _streamingText.value = event.accumulatedText
+            }
+            is ThrottledStreamEvent.Completed -> {
+              outcome =
+                PassOutcome.Completed(
+                  rawText = event.rawText,
+                  promptTokens = event.promptTokens,
+                  completionTokens = event.completionTokens,
+                )
+            }
+            is ThrottledStreamEvent.Error -> {
+              outcome = PassOutcome.Error(partialText = event.partialText, message = event.message)
+            }
+          }
+        }
+    } finally {
+      slowNoticeJob.cancel()
+    }
+    return outcome
+  }
+
+  private fun sanitizeStreamingVisibleText(
+    snapshot: String,
+    isSkillCreatorActive: Boolean,
+  ): String {
+    val noTool = ToolPromptHelper.stripStreamingToolTags(snapshot)
+    val noMem = MemoryPromptHelper.stripStreamingTags(noTool)
+    return if (isSkillCreatorActive) {
+      SkillCreatorHelper.stripStreamingSkillCreatorTags(noMem)
+    } else {
+      noMem
+    }
+  }
+
+  private fun buildToolFollowUpHistory(
+    baseHistory: List<MessageEntity>,
+    conversationId: String,
+    assistantTagText: String,
+    toolResultText: String,
+  ): List<MessageEntity> {
+    val now = System.currentTimeMillis()
+    val assistantMsg =
+      MessageEntity(
+        id = "tool_call_${now}_a",
+        conversationId = conversationId,
+        role = MessageEntity.ROLE_ASSISTANT,
+        content = assistantTagText.trim(),
+        createdAt = now,
+      )
+    val userToolMsg =
+      MessageEntity(
+        id = "tool_result_${now}_u",
+        conversationId = conversationId,
+        role = MessageEntity.ROLE_USER,
+        content = toolResultText,
+        createdAt = now + 1L,
+      )
+    return baseHistory + assistantMsg + userToolMsg
+  }
+
   fun stopGeneration() {
     cancelInternal(savePartial = true)
   }
@@ -544,7 +764,9 @@ class AiGenerationCoordinator(
     val convId = currentMeta.conversationId
     val partial =
       SkillCreatorHelper.stripStreamingSkillCreatorTags(
-        MemoryPromptHelper.stripStreamingTags(latestPartialText)
+        MemoryPromptHelper.stripStreamingTags(
+          ToolPromptHelper.stripStreamingToolTags(latestPartialText)
+        )
       ).trim()
 
     latestRunToken = System.nanoTime()

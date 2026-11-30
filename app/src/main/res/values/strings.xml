@@ -178,6 +178,45 @@
     <string name="settings_voice_language_bengali">Bengali (বাংলাদেশ)</string>
     <string name="settings_voice_language_english">English (US)</string>
 
+    <!-- Web Search & Code Execution -->
+    <string name="settings_web_search_section">Web Search</string>
+    <string name="settings_web_search_note">Add your own Tavily or SerpAPI key (encrypted on-device) to let Ved look up live information on the web.</string>
+    <string name="settings_web_search_enable_title">Enable web search</string>
+    <string name="settings_web_search_enable_subtitle">Allow Ved to search the web when up-to-date answers are needed</string>
+    <string name="settings_web_search_missing_key_hint">Save at least one search API key below to enable</string>
+    <string name="settings_web_search_provider_label">Preferred search provider</string>
+    <string name="settings_web_search_provider_tavily">Tavily</string>
+    <string name="settings_web_search_provider_serpapi">SerpAPI</string>
+    <string name="settings_web_search_provider_auto">Auto</string>
+    <string name="settings_tavily_key_label">Tavily API Key</string>
+    <string name="settings_serpapi_key_label">SerpAPI Key</string>
+    <string name="settings_tool_key_placeholder">Paste API key…</string>
+    <string name="settings_tool_key_saved_status">Status: Saved (encrypted on-device)</string>
+
+    <string name="settings_code_exec_section">Code Execution</string>
+    <string name="settings_code_exec_note">Run Python, Node.js, or Bash inside an isolated E2B cloud sandbox when Code Mode is active.</string>
+    <string name="settings_code_exec_enable_title">Enable code execution</string>
+    <string name="settings_code_exec_enable_subtitle">Execute generated scripts in an isolated cloud sandbox</string>
+    <string name="settings_code_exec_missing_key_hint">Save an E2B API key below to enable</string>
+    <string name="settings_e2b_key_label">E2B API Key</string>
+
+    <string name="chat_searching_web">Searching the web…</string>
+    <string name="chat_searched_web_pill">🔍 Searched the web</string>
+    <string name="chat_web_sources_count">%1$d sources</string>
+    <string name="chat_sandbox_badge">Sandbox</string>
+    <string name="chat_sandbox_terminal_empty">(no output)</string>
+    <string name="chat_sandbox_disclaimer_title">Cloud Code Sandbox</string>
+    <string name="chat_sandbox_disclaimer_body">Code runs in a secure, isolated cloud sandbox — not on your device.</string>
+    <string name="chat_sandbox_disclaimer_confirm">Got it</string>
+    <string name="chat_reset_sandbox">Reset sandbox</string>
+    <string name="chat_start_fresh_sandbox">Start fresh sandbox</string>
+    <string name="chat_sandbox_reset_done">Sandbox session reset</string>
+    <string name="chat_code_mode_sandbox_active_hint">Code Mode — cloud sandbox execution enabled</string>
+    <string name="chat_nested_zip_unsupported">Nested ZIP files are not supported</string>
+    <string name="cd_sandbox_active">Cloud sandbox active</string>
+    <string name="cd_conversation_options">Conversation options</string>
+    <string name="cd_expand_sources">Expand search sources</string>
+
     <!-- Memory -->
     <string name="memory_title">Memory</string>
     <string name="memory_search_placeholder">Search memories…</string>

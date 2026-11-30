@@ -32,7 +32,7 @@ import com.example.data.util.SkillCreatorHelper
     SkillEntity::class,
     SkillFileEntity::class,
   ],
-  version = 6,
+  version = 7,
   exportSchema = false,
 )
 abstract class VedDatabase : RoomDatabase() {
@@ -215,6 +215,26 @@ abstract class VedDatabase : RoomDatabase() {
         }
       }
 
+    /**
+     * Combined schema migration for web search citations (`usedWebSearch`,
+     * `webSearchSourcesJson`) and cloud code sandbox execution (`activeSandboxId`,
+     * `usedCodeExecution`, `codeExecutionJson`).
+     */
+    val MIGRATION_6_7: Migration =
+      object : Migration(6, 7) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+          db.execSQL("ALTER TABLE `conversations` ADD COLUMN `activeSandboxId` TEXT")
+          db.execSQL(
+            "ALTER TABLE `messages` ADD COLUMN `usedWebSearch` INTEGER NOT NULL DEFAULT 0"
+          )
+          db.execSQL(
+            "ALTER TABLE `messages` ADD COLUMN `usedCodeExecution` INTEGER NOT NULL DEFAULT 0"
+          )
+          db.execSQL("ALTER TABLE `messages` ADD COLUMN `webSearchSourcesJson` TEXT")
+          db.execSQL("ALTER TABLE `messages` ADD COLUMN `codeExecutionJson` TEXT")
+        }
+      }
+
     val SEED_SYSTEM_SKILLS_CALLBACK: RoomDatabase.Callback =
       object : RoomDatabase.Callback() {
         override fun onCreate(db: SupportSQLiteDatabase) {
@@ -256,6 +276,7 @@ abstract class VedDatabase : RoomDatabase() {
           MIGRATION_3_4,
           MIGRATION_4_5,
           MIGRATION_5_6,
+          MIGRATION_6_7,
         )
         .addCallback(SEED_SYSTEM_SKILLS_CALLBACK)
         .build()

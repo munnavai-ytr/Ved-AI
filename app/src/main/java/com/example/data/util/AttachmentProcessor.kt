@@ -77,6 +77,7 @@ sealed interface AttachmentPrepareResult {
     val archiveName: String,
     val attachments: List<PendingAttachment>,
     val skippedEntries: Int = 0,
+    val nestedZipCount: Int = 0,
     val isPrimarilyCode: Boolean = false,
     val summaryMessage: String,
   ) : AttachmentPrepareResult
@@ -109,8 +110,9 @@ object AttachmentProcessor {
   const val MAX_CLOUD_SINGLE_FILE_BYTES = 500L * 1024L * 1024L
   const val MAX_SINGLE_VIDEO_BYTES = MAX_CLOUD_SINGLE_FILE_BYTES
   const val MAX_TEXT_CHARS = 400_000
-  const val MAX_ZIP_SINGLE_ENTRY_BYTES = 256L * 1024L * 1024L
-  const val MAX_ZIP_EXTRACTED_BYTES = 2L * 1024L * 1024L * 1024L
+  const val MAX_ZIP_SINGLE_ENTRY_BYTES = 50L * 1024L * 1024L
+  const val MAX_ZIP_EXTRACTED_BYTES = 50L * 1024L * 1024L
+  const val MAX_ZIP_ENTRIES = 500
   private const val MAX_RAW_TEXT_READ_BYTES = 4L * 1024L * 1024L
 
   private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "bmp")
@@ -237,7 +239,7 @@ object AttachmentProcessor {
 
       when {
         isZipFile(reportedMime, ext) ->
-          prepareZipArchive(
+          prepareZipAttachment(
             appContext = appContext,
             resolver = resolver,
             sourceUri = sourceUri,
@@ -292,7 +294,7 @@ object AttachmentProcessor {
       }
     }
 
-  private suspend fun prepareZipArchive(
+  private suspend fun prepareZipAttachment(
     appContext: Context,
     resolver: ContentResolver,
     sourceUri: Uri,
@@ -300,7 +302,10 @@ object AttachmentProcessor {
     existingAttachments: List<PendingAttachment>,
   ): AttachmentPrepareResult {
     val archiveName = displayName.ifBlank { "archive.zip" }
-    val extractDir = File(appContext.cacheDir, "zip_extract_${UUID.randomUUID()}").apply { mkdirs() }
+    val zipId = UUID.randomUUID().toString()
+    val attachmentsRoot = File(appContext.filesDir, ATTACHMENTS_DIR).apply { mkdirs() }
+    val copiedZipFile = File(attachmentsRoot, "$zipId.zip")
+    val extractDir = File(File(attachmentsRoot, "extracted"), zipId).apply { mkdirs() }
     val extractCanonicalRoot = extractDir.canonicalFile
 
     return try {
@@ -311,12 +316,40 @@ object AttachmentProcessor {
             "Could not open archive \"$archiveName\".",
           )
 
+      var copiedZipBytes = 0L
+      input.use { src ->
+        FileOutputStream(copiedZipFile).use { dst ->
+          val buf = ByteArray(16 * 1024)
+          while (true) {
+            val read = src.read(buf)
+            if (read <= 0) break
+            copiedZipBytes += read
+            if (copiedZipBytes > MAX_ZIP_EXTRACTED_BYTES) {
+              return AttachmentPrepareResult.Failure(
+                AttachmentFailureReason.PAYLOAD_BUDGET_EXCEEDED,
+                "Archive \"$archiveName\" exceeds the 50 MB size limit.",
+              )
+            }
+            dst.write(buf, 0, read)
+          }
+        }
+      }
+
+      if (copiedZipBytes <= 0L) {
+        return AttachmentPrepareResult.Failure(
+          AttachmentFailureReason.DECODE_FAILED,
+          "Archive \"$archiveName\" is empty.",
+        )
+      }
+
       val preparedEntries = ArrayList<PendingAttachment>()
       val currentRunningList = existingAttachments.toMutableList()
       var totalExtractedBytes = 0L
+      var nonIgnoredEntries = 0
       var skippedCount = 0
+      var nestedZipCount = 0
 
-      input.use { rawStream ->
+      copiedZipFile.inputStream().use { rawStream ->
         ZipInputStream(rawStream).use { zip ->
           var entry = zip.nextEntry
           while (entry != null) {
@@ -329,6 +362,14 @@ object AttachmentProcessor {
                 continue
               }
 
+              nonIgnoredEntries++
+              if (nonIgnoredEntries > MAX_ZIP_ENTRIES) {
+                return AttachmentPrepareResult.Failure(
+                  AttachmentFailureReason.PAYLOAD_BUDGET_EXCEEDED,
+                  "Archive \"$archiveName\" contains more than $MAX_ZIP_ENTRIES files and cannot be attached.",
+                )
+              }
+
               // Zip-Slip path traversal guard using canonical path verification
               val normalizedTarget = File(extractDir, rawEntryName).canonicalFile
               if (!normalizedTarget.path.startsWith(extractCanonicalRoot.path + File.separator)) {
@@ -338,55 +379,55 @@ object AttachmentProcessor {
                 )
               }
 
-              normalizedTarget.parentFile?.mkdirs()
-              var entryBytes = 0L
-              var entrySkippedForSize = false
-              FileOutputStream(normalizedTarget).use { out ->
-                val buf = ByteArray(16 * 1024)
-                while (true) {
-                  val read = zip.read(buf)
-                  if (read <= 0) break
-                  entryBytes += read
-                  totalExtractedBytes += read
-                  if (entryBytes > MAX_ZIP_SINGLE_ENTRY_BYTES || totalExtractedBytes > MAX_ZIP_EXTRACTED_BYTES) {
-                    entrySkippedForSize = true
-                    break
-                  }
-                  out.write(buf, 0, read)
-                }
+              val entryExt = normalizedTarget.name.substringAfterLast('.', "").lowercase()
+              if (entryExt == "zip") {
+                nestedZipCount++
+                skippedCount++
+                zip.closeEntry()
+                entry = zip.nextEntry
+                continue
               }
-
-              if (entrySkippedForSize) {
-                normalizedTarget.delete()
+              if (entryExt in UNSUPPORTED_ARCHIVE_EXTENSIONS) {
                 skippedCount++
                 zip.closeEntry()
                 entry = zip.nextEntry
                 continue
               }
 
-              // Skip nested archives inside ZIPs cleanly while keeping supported files
-              val entryExt = normalizedTarget.name.substringAfterLast('.', "").lowercase()
-              if (entryExt == "zip" || entryExt in UNSUPPORTED_ARCHIVE_EXTENSIONS) {
-                skippedCount++
-              } else {
-                val entryDisplayName = rawEntryName.trimStart('/', '\\')
-                val entryResult =
-                  prepareExtractedFile(
-                    appContext = appContext,
-                    extractedFile = normalizedTarget,
-                    relativeDisplayName = entryDisplayName,
-                    archiveName = archiveName,
-                    existingAttachments = currentRunningList,
-                  )
-                when (entryResult) {
-                  is AttachmentPrepareResult.Success -> {
-                    preparedEntries.add(entryResult.attachment)
-                    currentRunningList.add(entryResult.attachment)
+              normalizedTarget.parentFile?.mkdirs()
+              FileOutputStream(normalizedTarget).use { out ->
+                val buf = ByteArray(16 * 1024)
+                while (true) {
+                  val read = zip.read(buf)
+                  if (read <= 0) break
+                  totalExtractedBytes += read
+                  if (totalExtractedBytes > MAX_ZIP_EXTRACTED_BYTES) {
+                    return AttachmentPrepareResult.Failure(
+                      AttachmentFailureReason.PAYLOAD_BUDGET_EXCEEDED,
+                      "Archive \"$archiveName\" exceeds the 50 MB total extracted size limit.",
+                    )
                   }
-                  else -> skippedCount++
+                  out.write(buf, 0, read)
                 }
               }
-              // Delete temporary extracted copy immediately so peak disk stays 1x
+
+              val entryDisplayName = rawEntryName.trimStart('/', '\\')
+              val entryResult =
+                prepareExtractedFile(
+                  appContext = appContext,
+                  extractedFile = normalizedTarget,
+                  relativeDisplayName = entryDisplayName,
+                  archiveName = archiveName,
+                  existingAttachments = currentRunningList,
+                )
+              when (entryResult) {
+                is AttachmentPrepareResult.Success -> {
+                  preparedEntries.add(entryResult.attachment)
+                  currentRunningList.add(entryResult.attachment)
+                }
+                else -> skippedCount++
+              }
+              // Delete temporary extracted copy immediately so peak disk stays minimal
               normalizedTarget.delete()
             }
             zip.closeEntry()
@@ -396,24 +437,23 @@ object AttachmentProcessor {
       }
 
       if (preparedEntries.isEmpty()) {
-        return AttachmentPrepareResult.Failure(
-          AttachmentFailureReason.DECODE_FAILED,
-          "No supported text, code, image, audio, video, or PDF files were found inside \"$archiveName\".",
-        )
+        val message =
+          if (nestedZipCount > 0) {
+            "Nested ZIP files are not supported"
+          } else {
+            "No supported text, code, image, audio, video, or PDF files were found inside \"$archiveName\"."
+          }
+        return AttachmentPrepareResult.Failure(AttachmentFailureReason.DECODE_FAILED, message)
       }
 
       val primarilyCode = CodeModeHelper.isPrimarilyCodeArchive(preparedEntries)
-      val summary =
-        if (skippedCount > 0) {
-          "Extracted ${preparedEntries.size} files from $archiveName ($skippedCount skipped)"
-        } else {
-          "Extracted ${preparedEntries.size} files from $archiveName"
-        }
+      val summary = "Extracted ${preparedEntries.size} files from $archiveName"
 
       AttachmentPrepareResult.ZipExtracted(
         archiveName = archiveName,
         attachments = preparedEntries,
         skippedEntries = skippedCount,
+        nestedZipCount = nestedZipCount,
         isPrimarilyCode = primarilyCode,
         summaryMessage = summary,
       )
@@ -430,6 +470,7 @@ object AttachmentProcessor {
         "Could not extract \"$archiveName\": ${t.message ?: "corrupted archive"}",
       )
     } finally {
+      copiedZipFile.delete()
       extractDir.deleteRecursively()
     }
   }

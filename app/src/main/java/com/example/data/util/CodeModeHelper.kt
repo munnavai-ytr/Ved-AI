@@ -17,6 +17,15 @@ object CodeModeHelper {
       "3. Break multi-file edits into clear per-file sections so the user can export or apply each file cleanly.\n" +
       "4. NEVER claim that you compiled, executed, or ran tests on code unless the user explicitly pasted the build/test output. Be transparent about assumptions and state what the user should verify manually."
 
+  const val CODE_MODE_WITH_SANDBOX_SYSTEM_INSTRUCTION: String =
+    "## Code Mode Active (Cloud Sandbox Available)\n" +
+      "You are operating in Code Mode with access to an isolated E2B cloud execution sandbox (Python, Node.js, Bash).\n" +
+      "Follow these rules strictly:\n" +
+      "1. Read all attached or extracted source files carefully before answering. Reference exact file paths, symbol names, and line-level logic.\n" +
+      "2. Provide complete, copy-pasteable code blocks (with accurate language tags like ```kotlin, ```python, ```ts) or clearly scoped file-by-file diffs.\n" +
+      "3. Break multi-file edits into clear per-file sections so the user can export or apply each file cleanly.\n" +
+      "4. NEVER fabricate execution output. Only report execution results actually returned by the cloud sandbox."
+
   val CODE_EXTENSIONS: Set<String> =
     setOf(
       "kt",

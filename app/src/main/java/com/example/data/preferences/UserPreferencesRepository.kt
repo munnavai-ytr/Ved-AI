@@ -31,6 +31,10 @@ data class UserPreferences(
   val showSuggestedReplies: Boolean = true,
   val voiceInputLanguage: String = "system",
   val supabaseAnonymousUserId: String = "",
+  val webSearchEnabled: Boolean = false,
+  val preferredSearchProvider: String = "auto",
+  val codeExecutionEnabled: Boolean = false,
+  val codeExecutionDisclaimerShown: Boolean = false,
 ) {
   val activeModelId: String
     get() =
@@ -57,6 +61,10 @@ class UserPreferencesRepository(private val context: Context) {
         showSuggestedReplies = prefs[KEY_SHOW_SUGGESTED_REPLIES] ?: true,
         voiceInputLanguage = prefs[KEY_VOICE_INPUT_LANGUAGE] ?: "system",
         supabaseAnonymousUserId = prefs[KEY_SUPABASE_ANON_USER_ID] ?: "",
+        webSearchEnabled = prefs[KEY_WEB_SEARCH_ENABLED] ?: false,
+        preferredSearchProvider = prefs[KEY_PREFERRED_SEARCH_PROVIDER] ?: "auto",
+        codeExecutionEnabled = prefs[KEY_CODE_EXECUTION_ENABLED] ?: false,
+        codeExecutionDisclaimerShown = prefs[KEY_CODE_EXECUTION_DISCLAIMER_SHOWN] ?: false,
       )
     }
 
@@ -96,6 +104,28 @@ class UserPreferencesRepository(private val context: Context) {
     context.vedDataStore.edit { it[KEY_SUPABASE_ANON_USER_ID] = userId }
   }
 
+  suspend fun setWebSearchEnabled(enabled: Boolean) {
+    context.vedDataStore.edit { it[KEY_WEB_SEARCH_ENABLED] = enabled }
+  }
+
+  suspend fun setPreferredSearchProvider(provider: String) {
+    val normalized =
+      when (provider.trim().lowercase()) {
+        "tavily" -> "tavily"
+        "serpapi" -> "serpapi"
+        else -> "auto"
+      }
+    context.vedDataStore.edit { it[KEY_PREFERRED_SEARCH_PROVIDER] = normalized }
+  }
+
+  suspend fun setCodeExecutionEnabled(enabled: Boolean) {
+    context.vedDataStore.edit { it[KEY_CODE_EXECUTION_ENABLED] = enabled }
+  }
+
+  suspend fun setCodeExecutionDisclaimerShown(shown: Boolean) {
+    context.vedDataStore.edit { it[KEY_CODE_EXECUTION_DISCLAIMER_SHOWN] = shown }
+  }
+
   private companion object {
     val KEY_ACTIVE_PROVIDER = stringPreferencesKey("active_provider")
     val KEY_GEMINI_MODEL = stringPreferencesKey("gemini_model")
@@ -106,5 +136,10 @@ class UserPreferencesRepository(private val context: Context) {
     val KEY_SHOW_SUGGESTED_REPLIES = booleanPreferencesKey("show_suggested_replies")
     val KEY_VOICE_INPUT_LANGUAGE = stringPreferencesKey("voice_input_language")
     val KEY_SUPABASE_ANON_USER_ID = stringPreferencesKey("supabase_anon_user_id")
+    val KEY_WEB_SEARCH_ENABLED = booleanPreferencesKey("web_search_enabled")
+    val KEY_PREFERRED_SEARCH_PROVIDER = stringPreferencesKey("preferred_search_provider")
+    val KEY_CODE_EXECUTION_ENABLED = booleanPreferencesKey("code_execution_enabled")
+    val KEY_CODE_EXECUTION_DISCLAIMER_SHOWN =
+      booleanPreferencesKey("code_execution_disclaimer_shown")
   }
 }

@@ -14,6 +14,7 @@ import com.example.data.preferences.UserPreferences
 import com.example.data.preferences.UserPreferencesRepository
 import com.example.data.repository.ChatRepository
 import com.example.data.security.KeySource
+import com.example.data.security.ToolApiKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -45,6 +46,12 @@ data class SettingsUiState(
   val totalSkillsCount: Int = 0,
   val showSuggestedReplies: Boolean = true,
   val voiceInputLanguage: String = "system",
+  val webSearchEnabled: Boolean = false,
+  val preferredSearchProvider: String = "auto",
+  val hasTavilyKey: Boolean = false,
+  val hasSerpApiKey: Boolean = false,
+  val codeExecutionEnabled: Boolean = false,
+  val hasE2bKey: Boolean = false,
   val isBackupBusy: Boolean = false,
   val feedbackMessage: String? = null,
 ) {
@@ -84,10 +91,24 @@ class SettingsViewModel(
       initialValue = UserPreferences(),
     )
 
+  private data class KeyStatuses(
+    val geminiKeySource: KeySource = KeySource.MISSING,
+    val openRouterKeySource: KeySource = KeySource.MISSING,
+    val hasTavilyKey: Boolean = false,
+    val hasSerpApiKey: Boolean = false,
+    val hasE2bKey: Boolean = false,
+  )
+
   private val keyStatusesFlow =
     repository.keyVersionFlow
       .combine(prefsFlow) { _, _ ->
-        repository.getKeySource(AiProvider.GEMINI) to repository.getKeySource(AiProvider.OPENROUTER)
+        KeyStatuses(
+          geminiKeySource = repository.getKeySource(AiProvider.GEMINI),
+          openRouterKeySource = repository.getKeySource(AiProvider.OPENROUTER),
+          hasTavilyKey = repository.hasToolKey(ToolApiKey.TAVILY),
+          hasSerpApiKey = repository.hasToolKey(ToolApiKey.SERP_API),
+          hasE2bKey = repository.hasToolKey(ToolApiKey.E2B),
+        )
       }
 
   private val geminiCatalogFlow =
@@ -152,12 +173,18 @@ class SettingsViewModel(
           isLoadingOpenRouterModels = openRouterCatalog.isLoading,
           openRouterModelsError = openRouterCatalog.error,
           modelSearchQuery = openRouterCatalog.query,
-          geminiKeySource = keySources.first,
-          openRouterKeySource = keySources.second,
+          geminiKeySource = keySources.geminiKeySource,
+          openRouterKeySource = keySources.openRouterKeySource,
           enabledSkillsCount = statusMeta.enabledSkillsCount,
           totalSkillsCount = statusMeta.totalSkillsCount,
           showSuggestedReplies = prefs.showSuggestedReplies,
           voiceInputLanguage = prefs.voiceInputLanguage,
+          webSearchEnabled = prefs.webSearchEnabled,
+          preferredSearchProvider = prefs.preferredSearchProvider,
+          hasTavilyKey = keySources.hasTavilyKey,
+          hasSerpApiKey = keySources.hasSerpApiKey,
+          codeExecutionEnabled = prefs.codeExecutionEnabled,
+          hasE2bKey = keySources.hasE2bKey,
           isBackupBusy = statusMeta.isBackupBusy,
           feedbackMessage = statusMeta.feedbackMessage,
         )
@@ -201,6 +228,40 @@ class SettingsViewModel(
 
   fun setVoiceInputLanguage(lang: String) {
     viewModelScope.launch { preferencesRepository.setVoiceInputLanguage(lang) }
+  }
+
+  fun setWebSearchEnabled(enabled: Boolean) {
+    viewModelScope.launch { preferencesRepository.setWebSearchEnabled(enabled) }
+  }
+
+  fun setPreferredSearchProvider(provider: String) {
+    viewModelScope.launch { preferencesRepository.setPreferredSearchProvider(provider) }
+  }
+
+  fun setCodeExecutionEnabled(enabled: Boolean) {
+    viewModelScope.launch { preferencesRepository.setCodeExecutionEnabled(enabled) }
+  }
+
+  fun saveToolKey(tool: ToolApiKey, rawKey: String) {
+    viewModelScope.launch {
+      val trimmed = rawKey.trim()
+      if (trimmed.isEmpty()) return@launch
+      repository.setToolKey(tool, trimmed)
+      _feedbackMessage.value = "${tool.displayName} encrypted key saved"
+    }
+  }
+
+  fun clearToolKey(tool: ToolApiKey) {
+    viewModelScope.launch {
+      repository.clearToolKey(tool)
+      if ((tool == ToolApiKey.TAVILY || tool == ToolApiKey.SERP_API) && !repository.hasAnySearchKey()) {
+        preferencesRepository.setWebSearchEnabled(false)
+      }
+      if (tool == ToolApiKey.E2B && !repository.hasE2bKey()) {
+        preferencesRepository.setCodeExecutionEnabled(false)
+      }
+      _feedbackMessage.value = "${tool.displayName} API key removed"
+    }
   }
 
   fun saveSystemPrompt(prompt: String) {

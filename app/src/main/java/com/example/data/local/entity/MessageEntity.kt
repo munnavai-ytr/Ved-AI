@@ -36,6 +36,10 @@ data class MessageEntity(
   val promptTokens: Int? = null,
   val completionTokens: Int? = null,
   val activeSkillName: String? = null,
+  val usedWebSearch: Boolean = false,
+  val usedCodeExecution: Boolean = false,
+  val webSearchSourcesJson: String? = null,
+  val codeExecutionJson: String? = null,
 ) {
   companion object {
     const val ROLE_USER = "user"

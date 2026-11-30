@@ -101,6 +101,15 @@ interface ChatDao {
   @Query("UPDATE conversations SET folderId = :folderId WHERE id = :conversationId")
   suspend fun setConversationFolder(conversationId: String, folderId: String?)
 
+  @Query(
+    "UPDATE conversations SET activeSandboxId = :sandboxId, updatedAt = :updatedAt WHERE id = :conversationId"
+  )
+  suspend fun updateConversationSandboxId(
+    conversationId: String,
+    sandboxId: String?,
+    updatedAt: Long,
+  )
+
   @Query("DELETE FROM conversations WHERE id = :conversationId")
   suspend fun deleteConversationById(conversationId: String)
 
@@ -149,7 +158,11 @@ interface ChatDao {
         isError = :isError,
         promptTokens = :promptTokens,
         completionTokens = :completionTokens,
-        activeSkillName = COALESCE(:activeSkillName, activeSkillName)
+        activeSkillName = COALESCE(:activeSkillName, activeSkillName),
+        usedWebSearch = :usedWebSearch,
+        usedCodeExecution = :usedCodeExecution,
+        webSearchSourcesJson = :webSearchSourcesJson,
+        codeExecutionJson = :codeExecutionJson
     WHERE id = :messageId
     """
   )
@@ -160,6 +173,10 @@ interface ChatDao {
     promptTokens: Int?,
     completionTokens: Int?,
     activeSkillName: String? = null,
+    usedWebSearch: Boolean = false,
+    usedCodeExecution: Boolean = false,
+    webSearchSourcesJson: String? = null,
+    codeExecutionJson: String? = null,
   )
 
   @Query("DELETE FROM messages WHERE id = :messageId")

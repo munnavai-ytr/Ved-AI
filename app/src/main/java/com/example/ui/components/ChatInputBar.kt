@@ -133,6 +133,7 @@ fun ChatInputBar(
   onAcceptCodeModeSuggestion: () -> Unit = {},
   onDismissCodeModeSuggestion: () -> Unit = {},
   isPreparingAttachments: Boolean = false,
+  isCodeExecutionActive: Boolean = false,
   modifier: Modifier = Modifier,
 ) {
   val haptic = LocalHapticFeedback.current
@@ -223,7 +224,7 @@ fun ChatInputBar(
           }
 
           AnimatedVisibility(visible = isCodeMode) {
-            CodeModeActiveBanner()
+            CodeModeActiveBanner(isSandboxEnabled = isCodeExecutionActive)
           }
 
           AnimatedVisibility(visible = isListening) {
@@ -567,7 +568,7 @@ private fun CodeModeSuggestionBanner(
 }
 
 @Composable
-private fun CodeModeActiveBanner() {
+private fun CodeModeActiveBanner(isSandboxEnabled: Boolean = false) {
   Column(modifier = Modifier.fillMaxWidth().testTag("code_mode_active_banner")) {
     Row(
       modifier =
@@ -584,7 +585,9 @@ private fun CodeModeActiveBanner() {
         modifier = Modifier.size(15.dp),
       )
       Text(
-        text = stringResource(R.string.chat_code_mode_active_hint),
+        text =
+          if (isSandboxEnabled) stringResource(R.string.chat_code_mode_sandbox_active_hint)
+          else stringResource(R.string.chat_code_mode_active_hint),
         style = MaterialTheme.typography.labelSmall,
         color = MaterialTheme.colorScheme.onPrimaryContainer,
         maxLines = 1,

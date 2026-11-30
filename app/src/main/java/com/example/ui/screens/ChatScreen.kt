@@ -43,11 +43,14 @@ import androidx.compose.material.icons.automirrored.rounded.CallSplit
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.Key
+import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DropdownMenu
@@ -65,6 +68,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
@@ -148,6 +152,7 @@ fun ChatScreen(
   val clipboard = LocalClipboardManager.current
   val haptic = LocalHapticFeedback.current
   var showShareMenu by remember { mutableStateOf(false) }
+  var showConversationMenu by remember { mutableStateOf(false) }
   var showSkillPicker by remember { mutableStateOf(false) }
   var askedNotificationPermission by remember { mutableStateOf(false) }
   var pendingSendAction by remember { mutableStateOf<(() -> Unit)?>(null) }
@@ -267,11 +272,11 @@ fun ChatScreen(
 
   val documentPickerLauncher =
     rememberLauncherForActivityResult(
-      contract = ActivityResultContracts.OpenMultipleDocuments()
-    ) { uris ->
-      if (uris.isNotEmpty()) {
-        persistReadPermissions(context, uris)
-        viewModel.attachFiles(uris)
+      contract = OpenableDocumentContract()
+    ) { uri ->
+      if (uri != null) {
+        persistReadPermissions(context, listOf(uri))
+        viewModel.attachFiles(listOf(uri))
       }
     }
 
@@ -336,12 +341,24 @@ fun ChatScreen(
   val undoLabel = stringResource(R.string.action_undo)
   val deletedMessage = stringResource(R.string.chat_deleted)
   val shareChooserTitle = stringResource(R.string.chat_share_title)
+  val startFreshSandboxLabel = stringResource(R.string.chat_start_fresh_sandbox)
 
   LaunchedEffect(Unit) {
     viewModel.events.collect { event ->
       when (event) {
         is ChatUiEvent.ShowMessage -> {
           snackbarHostState.showSnackbar(event.message)
+        }
+        is ChatUiEvent.SandboxError -> {
+          val result =
+            snackbarHostState.showSnackbar(
+              message = event.message,
+              actionLabel = startFreshSandboxLabel,
+              duration = SnackbarDuration.Long,
+            )
+          if (result == SnackbarResult.ActionPerformed) {
+            viewModel.resetSandbox(event.conversationId)
+          }
         }
         is ChatUiEvent.CopyText -> {
           clipboard.setText(AnnotatedString(event.text))
@@ -488,6 +505,8 @@ fun ChatScreen(
         if (isGeminiActive) {
           documentPickerLauncher.launch(
             arrayOf(
+              "application/zip",
+              "application/x-zip-compressed",
               "image/*",
               "application/pdf",
               "text/*",
@@ -601,29 +620,42 @@ fun ChatScreen(
             }
           },
           title = {
-            Surface(
-              onClick = onOpenSettings,
-              shape = RoundedCornerShape(14.dp),
-              color = MaterialTheme.colorScheme.surfaceContainer,
-              modifier = Modifier.heightIn(min = 40.dp).testTag("model_chip_button"),
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-              Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+              Surface(
+                onClick = onOpenSettings,
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                modifier = Modifier.heightIn(min = 40.dp).testTag("model_chip_button"),
               ) {
-                Text(
-                  text = activeModelChipText,
-                  style = MaterialTheme.typography.labelLarge,
-                  color = MaterialTheme.colorScheme.onSurface,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis,
-                )
+                Row(
+                  modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                  Text(
+                    text = activeModelChipText,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                  Icon(
+                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = stringResource(R.string.cd_settings),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp),
+                  )
+                }
+              }
+              if (uiState.activeSandboxId != null) {
                 Icon(
-                  imageVector = Icons.Rounded.KeyboardArrowDown,
-                  contentDescription = stringResource(R.string.cd_settings),
-                  tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                  modifier = Modifier.size(16.dp),
+                  imageVector = Icons.Outlined.Terminal,
+                  contentDescription = stringResource(R.string.cd_sandbox_active),
+                  tint = MaterialTheme.colorScheme.primary,
+                  modifier = Modifier.size(18.dp).testTag("sandbox_active_icon"),
                 )
               }
             }
@@ -681,6 +713,39 @@ fun ChatScreen(
                 imageVector = Icons.Outlined.EditNote,
                 contentDescription = stringResource(R.string.cd_new_chat),
               )
+            }
+
+            if (uiState.activeConversationId != null &&
+              (uiState.activeSandboxId != null || uiState.isCodeExecutionActive)
+            ) {
+              Box {
+                IconButton(
+                  onClick = { showConversationMenu = true },
+                  modifier = Modifier.testTag("conversation_overflow_button"),
+                ) {
+                  Icon(
+                    imageVector = Icons.Rounded.MoreVert,
+                    contentDescription = stringResource(R.string.cd_conversation_options),
+                  )
+                }
+                DropdownMenu(
+                  expanded = showConversationMenu,
+                  onDismissRequest = { showConversationMenu = false },
+                ) {
+                  DropdownMenuItem(
+                    text = { Text(stringResource(R.string.chat_reset_sandbox)) },
+                    leadingIcon = {
+                      Icon(imageVector = Icons.Outlined.Terminal, contentDescription = null)
+                    },
+                    onClick = {
+                      showConversationMenu = false
+                      haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                      viewModel.resetSandbox()
+                    },
+                    modifier = Modifier.testTag("reset_sandbox_menu_item"),
+                  )
+                }
+              }
             }
           },
         )
@@ -845,6 +910,7 @@ fun ChatScreen(
           onAcceptCodeModeSuggestion = viewModel::acceptCodeModeSuggestion,
           onDismissCodeModeSuggestion = viewModel::dismissCodeModeSuggestion,
           isPreparingAttachments = uiState.isPreparingAttachments,
+          isCodeExecutionActive = uiState.isCodeExecutionActive,
         )
       }
     }
@@ -859,6 +925,23 @@ fun ChatScreen(
         showSkillPicker = false
       },
       onDismiss = { showSkillPicker = false },
+    )
+  }
+
+  if (uiState.showSandboxDisclaimerDialog) {
+    AlertDialog(
+      onDismissRequest = viewModel::dismissSandboxDisclaimer,
+      title = { Text(stringResource(R.string.chat_sandbox_disclaimer_title)) },
+      text = { Text(stringResource(R.string.chat_sandbox_disclaimer_body)) },
+      confirmButton = {
+        TextButton(
+          onClick = viewModel::dismissSandboxDisclaimer,
+          modifier = Modifier.testTag("sandbox_disclaimer_confirm_button"),
+        ) {
+          Text(stringResource(R.string.chat_sandbox_disclaimer_confirm))
+        }
+      },
+      modifier = Modifier.testTag("sandbox_disclaimer_dialog"),
     )
   }
 }
@@ -1152,6 +1235,14 @@ private fun ChatEmptyState(
           }
         }
       }
+    }
+  }
+}
+
+private class OpenableDocumentContract : ActivityResultContracts.OpenDocument() {
+  override fun createIntent(context: Context, input: Array<String>): Intent {
+    return super.createIntent(context, input).apply {
+      addCategory(Intent.CATEGORY_OPENABLE)
     }
   }
 }

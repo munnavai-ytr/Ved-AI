@@ -38,4 +38,5 @@ data class ConversationEntity(
   val isPinned: Boolean = false,
   val folderId: String? = null,
   val branchedFromConversationId: String? = null,
+  val activeSandboxId: String? = null,
 )

@@ -22,6 +22,15 @@ enum class KeySource {
 }
 
 /**
+ * External tool API keys stored exclusively via user input in EncryptedSharedPreferences.
+ */
+enum class ToolApiKey(val prefKey: String, val displayName: String) {
+  TAVILY("tool_tavily_api_key", "Tavily"),
+  SERP_API("tool_serpapi_api_key", "SerpAPI"),
+  E2B("tool_e2b_api_key", "E2B"),
+}
+
+/**
  * Manages optional local API key overrides encrypted via Android Keystore /
  * EncryptedSharedPreferences, falling back to build-time BuildConfig secrets.
  */
@@ -86,6 +95,33 @@ open class ApiKeyStore(private val context: Context) {
   suspend fun clearOverrideKey(provider: AiProvider) =
     withContext(Dispatchers.IO) {
       getEncryptedPrefs().edit().remove(prefKeyFor(provider)).apply()
+      _keyVersion.value += 1
+    }
+
+  open suspend fun getToolKey(tool: ToolApiKey): String =
+    withContext(Dispatchers.IO) {
+      getEncryptedPrefs().getString(tool.prefKey, null)?.trim().orEmpty()
+    }
+
+  open suspend fun hasToolKey(tool: ToolApiKey): Boolean = getToolKey(tool).isNotEmpty()
+
+  suspend fun setToolKey(tool: ToolApiKey, rawKey: String) =
+    withContext(Dispatchers.IO) {
+      val sanitized = rawKey.trim()
+      getEncryptedPrefs().edit().apply {
+        if (sanitized.isEmpty()) {
+          remove(tool.prefKey)
+        } else {
+          putString(tool.prefKey, sanitized)
+        }
+        apply()
+      }
+      _keyVersion.value += 1
+    }
+
+  suspend fun clearToolKey(tool: ToolApiKey) =
+    withContext(Dispatchers.IO) {
+      getEncryptedPrefs().edit().remove(tool.prefKey).apply()
       _keyVersion.value += 1
     }
 

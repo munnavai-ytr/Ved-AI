@@ -74,11 +74,29 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.local.entity.MessageAttachmentEntity
 import com.example.data.local.entity.MessageEntity
+import com.example.data.remote.WebSearchResult
+import com.example.data.repository.CodeExecutionRecord
 import com.example.data.util.AttachmentTypes
+import com.example.data.util.CodeSyntaxHighlighter
 import com.example.data.util.ImageProcessor
+import com.example.data.util.ToolPromptHelper
+import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.LocalVedColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
@@ -167,6 +185,10 @@ fun ChatMessageItem(
       createdSkillName = createdSkillName,
       onOpenCreatedSkill = onOpenCreatedSkill,
       onExportCode = onExportCode,
+      usedWebSearch = message.usedWebSearch,
+      webSearchSourcesJson = message.webSearchSourcesJson,
+      usedCodeExecution = message.usedCodeExecution,
+      codeExecutionJson = message.codeExecutionJson,
       modifier = modifier,
     )
   }
@@ -380,12 +402,26 @@ private fun AssistantMessageBlock(
   createdSkillName: String? = null,
   onOpenCreatedSkill: (() -> Unit)? = null,
   onExportCode: ((language: String, code: String) -> Unit)? = null,
+  usedWebSearch: Boolean = false,
+  webSearchSourcesJson: String? = null,
+  usedCodeExecution: Boolean = false,
+  codeExecutionJson: String? = null,
   modifier: Modifier = Modifier,
 ) {
   val clipboard = LocalClipboardManager.current
   val haptic = LocalHapticFeedback.current
   var copied by remember { mutableStateOf(false) }
   val modelDisplayName = remember(modelId) { modelId?.substringAfterLast('/') }
+  val webSearchSources =
+    remember(usedWebSearch, webSearchSourcesJson) {
+      if (usedWebSearch) ToolPromptHelper.decodeWebSearchSources(webSearchSourcesJson)
+      else emptyList()
+    }
+  val codeExecutionRecord =
+    remember(usedCodeExecution, codeExecutionJson) {
+      if (usedCodeExecution) ToolPromptHelper.decodeCodeExecutionRecord(codeExecutionJson)
+      else null
+    }
 
   LaunchedEffect(copied) {
     if (copied) {
@@ -468,6 +504,14 @@ private fun AssistantMessageBlock(
         onExportCode = if (!isStreaming) onExportCode else null,
         modifier = Modifier.fillMaxWidth(),
       )
+    }
+
+    if (!isStreaming && codeExecutionRecord != null) {
+      SandboxExecutionCard(record = codeExecutionRecord)
+    }
+
+    if (!isStreaming && usedWebSearch) {
+      WebSearchSourcesPill(sources = webSearchSources)
     }
 
     // Message actions & token usage indicator
@@ -699,6 +743,303 @@ private fun ThinkingIndicator(
         color = dotColor.copy(alpha = 0.78f),
         modifier = Modifier.testTag("thinking_slow_notice"),
       )
+    }
+  }
+}
+
+@Composable
+private fun WebSearchSourcesPill(
+  sources: List<WebSearchResult>,
+  modifier: Modifier = Modifier,
+) {
+  var expanded by remember { mutableStateOf(false) }
+  val uriHandler = LocalUriHandler.current
+  val haptic = LocalHapticFeedback.current
+
+  Column(
+    modifier = modifier.fillMaxWidth(),
+    verticalArrangement = Arrangement.spacedBy(6.dp),
+  ) {
+    Surface(
+      onClick = {
+        if (sources.isNotEmpty()) {
+          haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+          expanded = !expanded
+        }
+      },
+      shape = RoundedCornerShape(14.dp),
+      color = MaterialTheme.colorScheme.surfaceContainerHigh,
+      modifier = Modifier.heightIn(min = 36.dp).testTag("web_search_pill"),
+    ) {
+      Row(
+        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        Text(
+          text = stringResource(R.string.chat_searched_web_pill),
+          style = MaterialTheme.typography.labelMedium,
+          color = MaterialTheme.colorScheme.onSurface,
+        )
+        if (sources.isNotEmpty()) {
+          Text(
+            text = stringResource(R.string.chat_web_sources_count, sources.size),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.primary,
+          )
+          Icon(
+            imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+            contentDescription = stringResource(R.string.cd_expand_sources),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(16.dp),
+          )
+        }
+      }
+    }
+
+    AnimatedVisibility(visible = expanded && sources.isNotEmpty()) {
+      Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier.fillMaxWidth().testTag("web_search_sources_list"),
+      ) {
+        Column(
+          modifier = Modifier.padding(vertical = 6.dp),
+          verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+          sources.forEachIndexed { index, source ->
+            Surface(
+              onClick = {
+                runCatching { uriHandler.openUri(source.url) }
+              },
+              color = Color.Transparent,
+              modifier =
+                Modifier.fillMaxWidth()
+                  .heightIn(min = 48.dp)
+                  .testTag("web_search_source_$index"),
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+              ) {
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text = source.title,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                  Text(
+                    text = source.url,
+                    style =
+                      MaterialTheme.typography.labelSmall.copy(
+                        textDecoration = TextDecoration.Underline
+                      ),
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                }
+                Icon(
+                  imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                  contentDescription = null,
+                  tint = MaterialTheme.colorScheme.primary,
+                  modifier = Modifier.size(15.dp),
+                )
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun SandboxExecutionCard(
+  record: CodeExecutionRecord,
+  modifier: Modifier = Modifier,
+) {
+  val clipboard = LocalClipboardManager.current
+  val haptic = LocalHapticFeedback.current
+  val vedColors = LocalVedColors.current
+  var copied by remember { mutableStateOf(false) }
+
+  LaunchedEffect(copied) {
+    if (copied) {
+      delay(1600)
+      copied = false
+    }
+  }
+
+  val highlightedCode =
+    remember(record.code, record.language, vedColors.syntax) {
+      CodeSyntaxHighlighter.highlight(
+        code = record.code,
+        language = record.language,
+        colors = vedColors.syntax,
+      )
+    }
+
+  val terminalBg = Color(0xFF0D1117)
+  val terminalHeaderBg = Color(0xFF161B22)
+  val terminalStdoutColor = Color(0xFFE6EDF3)
+  val terminalStderrColor = Color(0xFFFF7B72)
+  val terminalMutedColor = Color(0xFF8B949E)
+  val exitSuccessColor = Color(0xFF3FB950)
+
+  Surface(
+    shape = RoundedCornerShape(16.dp),
+    color = vedColors.codeBackground,
+    tonalElevation = 1.dp,
+    modifier = modifier.fillMaxWidth().testTag("sandbox_execution_card"),
+  ) {
+    Column {
+      Row(
+        modifier =
+          Modifier.fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.75f))
+            .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        Surface(
+          shape = RoundedCornerShape(8.dp),
+          color = MaterialTheme.colorScheme.primaryContainer,
+          modifier = Modifier.testTag("sandbox_execution_badge"),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Outlined.Terminal,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.onPrimaryContainer,
+              modifier = Modifier.size(13.dp),
+            )
+            Text(
+              text = stringResource(R.string.chat_sandbox_badge),
+              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+              color = MaterialTheme.colorScheme.onPrimaryContainer,
+            )
+          }
+        }
+
+        Text(
+          text = record.language.lowercase(),
+          style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        Spacer(modifier = Modifier.weight(1f))
+
+        Surface(
+          shape = RoundedCornerShape(6.dp),
+          color =
+            if (record.exitCode == 0) exitSuccessColor.copy(alpha = 0.16f)
+            else MaterialTheme.colorScheme.errorContainer,
+        ) {
+          Text(
+            text = "exit ${record.exitCode}",
+            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+            color =
+              if (record.exitCode == 0) exitSuccessColor else MaterialTheme.colorScheme.error,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+          )
+        }
+
+        IconButton(
+          onClick = {
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            clipboard.setText(AnnotatedString(record.code))
+            copied = true
+          },
+          modifier = Modifier.testTag("copy_sandbox_code_button"),
+        ) {
+          Icon(
+            imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+            contentDescription = stringResource(R.string.cd_copy_message),
+            tint =
+              if (copied) MaterialTheme.colorScheme.primary
+              else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(16.dp),
+          )
+        }
+      }
+
+      Box(
+        modifier =
+          Modifier.fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+      ) {
+        Text(
+          text = highlightedCode,
+          style =
+            MaterialTheme.typography.bodyMedium.copy(
+              fontFamily = JetBrainsMonoFontFamily,
+              fontSize = 12.5.sp,
+              lineHeight = 18.sp,
+            ),
+          color = MaterialTheme.colorScheme.onSurface,
+        )
+      }
+
+      HorizontalDivider(color = terminalHeaderBg)
+
+      Column(
+        modifier =
+          Modifier.fillMaxWidth()
+            .background(terminalBg)
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .testTag("sandbox_terminal_output"),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        if (record.stdout.isBlank() && record.stderr.isBlank()) {
+          Text(
+            text = stringResource(R.string.chat_sandbox_terminal_empty),
+            style =
+              MaterialTheme.typography.bodySmall.copy(
+                fontFamily = JetBrainsMonoFontFamily,
+                fontSize = 12.sp,
+              ),
+            color = terminalMutedColor,
+          )
+        } else {
+          if (record.stdout.isNotBlank()) {
+            Box(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+              Text(
+                text = record.stdout,
+                style =
+                  MaterialTheme.typography.bodySmall.copy(
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontSize = 12.5.sp,
+                    lineHeight = 18.sp,
+                  ),
+                color = terminalStdoutColor,
+              )
+            }
+          }
+          if (record.stderr.isNotBlank()) {
+            Box(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+              Text(
+                text = record.stderr,
+                style =
+                  MaterialTheme.typography.bodySmall.copy(
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontSize = 12.5.sp,
+                    lineHeight = 18.sp,
+                  ),
+                color = terminalStderrColor,
+              )
+            }
+          }
+        }
+      }
     }
   }
 }

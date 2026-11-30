@@ -82,6 +82,7 @@ import com.example.data.model.AiModelInfo
 import com.example.data.model.AiProvider
 import com.example.data.model.ThemeMode
 import com.example.data.security.KeySource
+import com.example.data.security.ToolApiKey
 import com.example.ui.viewmodel.SettingsViewModel
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -502,6 +503,170 @@ fun SettingsScreen(
               keySource = uiState.openRouterKeySource,
               onSave = { key -> viewModel.saveKeyOverride(AiProvider.OPENROUTER, key) },
               onClear = { viewModel.clearKeyOverride(AiProvider.OPENROUTER) },
+            )
+          }
+        }
+
+        // 6. Web Search (Tavily + SerpAPI)
+        item {
+          SettingsSectionCard(title = stringResource(R.string.settings_web_search_section)) {
+            val hasAnySearchKey = uiState.hasTavilyKey || uiState.hasSerpApiKey
+            Text(
+              text = stringResource(R.string.settings_web_search_note),
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Row(
+              modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = stringResource(R.string.settings_web_search_enable_title),
+                  style = MaterialTheme.typography.titleSmall,
+                  color = MaterialTheme.colorScheme.onSurface,
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                  text =
+                    if (hasAnySearchKey) {
+                      stringResource(R.string.settings_web_search_enable_subtitle)
+                    } else {
+                      stringResource(R.string.settings_web_search_missing_key_hint)
+                    },
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+              Switch(
+                checked = uiState.webSearchEnabled && hasAnySearchKey,
+                onCheckedChange = { enabled ->
+                  haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                  viewModel.setWebSearchEnabled(enabled)
+                },
+                enabled = hasAnySearchKey,
+                modifier = Modifier.testTag("web_search_enable_switch"),
+              )
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Text(
+              text = stringResource(R.string.settings_web_search_provider_label),
+              style = MaterialTheme.typography.labelMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+
+            val searchProviders =
+              listOf(
+                "tavily" to stringResource(R.string.settings_web_search_provider_tavily),
+                "serpapi" to stringResource(R.string.settings_web_search_provider_serpapi),
+                "auto" to stringResource(R.string.settings_web_search_provider_auto),
+              )
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+              searchProviders.forEachIndexed { index, (id, label) ->
+                SegmentedButton(
+                  selected = uiState.preferredSearchProvider == id,
+                  onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    viewModel.setPreferredSearchProvider(id)
+                  },
+                  shape =
+                    SegmentedButtonDefaults.itemShape(
+                      index = index,
+                      count = searchProviders.size,
+                    ),
+                  modifier = Modifier.testTag("search_provider_$id"),
+                ) {
+                  Text(text = label, maxLines = 1)
+                }
+              }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Spacer(modifier = Modifier.height(16.dp))
+
+            ToolApiKeyBlock(
+              tagId = "tavily",
+              label = stringResource(R.string.settings_tavily_key_label),
+              isSaved = uiState.hasTavilyKey,
+              onSave = { key -> viewModel.saveToolKey(ToolApiKey.TAVILY, key) },
+              onClear = { viewModel.clearToolKey(ToolApiKey.TAVILY) },
+            )
+
+            Spacer(modifier = Modifier.height(16.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Spacer(modifier = Modifier.height(16.dp))
+
+            ToolApiKeyBlock(
+              tagId = "serpapi",
+              label = stringResource(R.string.settings_serpapi_key_label),
+              isSaved = uiState.hasSerpApiKey,
+              onSave = { key -> viewModel.saveToolKey(ToolApiKey.SERP_API, key) },
+              onClear = { viewModel.clearToolKey(ToolApiKey.SERP_API) },
+            )
+          }
+        }
+
+        // 7. Code Execution (E2B Cloud Sandbox)
+        item {
+          SettingsSectionCard(title = stringResource(R.string.settings_code_exec_section)) {
+            Text(
+              text = stringResource(R.string.settings_code_exec_note),
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Row(
+              modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = stringResource(R.string.settings_code_exec_enable_title),
+                  style = MaterialTheme.typography.titleSmall,
+                  color = MaterialTheme.colorScheme.onSurface,
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                  text =
+                    if (uiState.hasE2bKey) {
+                      stringResource(R.string.settings_code_exec_enable_subtitle)
+                    } else {
+                      stringResource(R.string.settings_code_exec_missing_key_hint)
+                    },
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+              Switch(
+                checked = uiState.codeExecutionEnabled && uiState.hasE2bKey,
+                onCheckedChange = { enabled ->
+                  haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                  viewModel.setCodeExecutionEnabled(enabled)
+                },
+                enabled = uiState.hasE2bKey,
+                modifier = Modifier.testTag("code_exec_enable_switch"),
+              )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Spacer(modifier = Modifier.height(16.dp))
+
+            ToolApiKeyBlock(
+              tagId = "e2b",
+              label = stringResource(R.string.settings_e2b_key_label),
+              isSaved = uiState.hasE2bKey,
+              onSave = { key -> viewModel.saveToolKey(ToolApiKey.E2B, key) },
+              onClear = { viewModel.clearToolKey(ToolApiKey.E2B) },
             )
           }
         }
@@ -997,5 +1162,83 @@ internal fun SuggestedRepliesSettingRow(
       onCheckedChange = onToggle,
       modifier = Modifier.testTag("show_suggested_replies_switch"),
     )
+  }
+}
+
+@Composable
+private fun ToolApiKeyBlock(
+  tagId: String,
+  label: String,
+  isSaved: Boolean,
+  onSave: (String) -> Unit,
+  onClear: () -> Unit,
+) {
+  var keyInput by remember { mutableStateOf("") }
+  var keyVisible by remember { mutableStateOf(false) }
+  val haptic = LocalHapticFeedback.current
+
+  Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Text(
+      text = label,
+      style = MaterialTheme.typography.titleSmall,
+      color = MaterialTheme.colorScheme.onSurface,
+    )
+    Text(
+      text =
+        if (isSaved) stringResource(R.string.settings_tool_key_saved_status)
+        else stringResource(R.string.settings_key_status_missing),
+      style = MaterialTheme.typography.labelSmall,
+      color =
+        if (isSaved) MaterialTheme.colorScheme.primary
+        else MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+
+    OutlinedTextField(
+      value = keyInput,
+      onValueChange = { keyInput = it },
+      placeholder = { Text(stringResource(R.string.settings_tool_key_placeholder)) },
+      singleLine = true,
+      visualTransformation =
+        if (keyVisible) VisualTransformation.None else PasswordVisualTransformation(),
+      trailingIcon = {
+        IconButton(onClick = { keyVisible = !keyVisible }) {
+          Icon(
+            imageVector =
+              if (keyVisible) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+            contentDescription = stringResource(R.string.cd_toggle_key_visibility),
+          )
+        }
+      },
+      shape = RoundedCornerShape(16.dp),
+      modifier = Modifier.fillMaxWidth().testTag("key_input_$tagId"),
+    )
+
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+      Button(
+        onClick = {
+          haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+          onSave(keyInput)
+          keyInput = ""
+        },
+        enabled = keyInput.isNotBlank(),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.heightIn(min = 48.dp).testTag("save_${tagId}_key"),
+      ) {
+        Text(text = stringResource(R.string.settings_key_save))
+      }
+
+      if (isSaved) {
+        OutlinedButton(
+          onClick = {
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            onClear()
+          },
+          shape = RoundedCornerShape(14.dp),
+          modifier = Modifier.heightIn(min = 48.dp).testTag("clear_${tagId}_key"),
+        ) {
+          Text(text = stringResource(R.string.settings_key_clear))
+        }
+      }
+    }
   }
 }

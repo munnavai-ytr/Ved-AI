@@ -3,13 +3,18 @@ package com.example.di
 import android.content.Context
 import com.example.data.local.VedDatabase
 import com.example.data.preferences.UserPreferencesRepository
+import com.example.data.remote.E2bApiService
 import com.example.data.remote.GeminiApiService
 import com.example.data.remote.GeminiFilesApiService
 import com.example.data.remote.GeminiFilesUploader
 import com.example.data.remote.OpenRouterApiService
+import com.example.data.remote.SerpApiService
 import com.example.data.remote.StreamingAiClient
 import com.example.data.remote.SupabaseStorageManager
+import com.example.data.remote.TavilyApiService
 import com.example.data.repository.ChatRepository
+import com.example.data.repository.CodeSandboxRepository
+import com.example.data.repository.WebSearchRepository
 import com.example.data.security.ApiKeyStore
 import com.example.service.AiGenerationCoordinator
 import com.squareup.moshi.Moshi
@@ -101,6 +106,62 @@ class AppContainer(context: Context) {
       .create(OpenRouterApiService::class.java)
   }
 
+  private val tavilyApi: TavilyApiService by lazy {
+    Retrofit.Builder()
+      .baseUrl("https://api.tavily.com/")
+      .client(standardOkHttpClient)
+      .addConverterFactory(MoshiConverterFactory.create(moshi))
+      .build()
+      .create(TavilyApiService::class.java)
+  }
+
+  private val serpApi: SerpApiService by lazy {
+    Retrofit.Builder()
+      .baseUrl("https://serpapi.com/")
+      .client(standardOkHttpClient)
+      .addConverterFactory(MoshiConverterFactory.create(moshi))
+      .build()
+      .create(SerpApiService::class.java)
+  }
+
+  private val e2bApi: E2bApiService by lazy {
+    Retrofit.Builder()
+      .baseUrl("https://api.e2b.app/")
+      .client(standardOkHttpClient)
+      .addConverterFactory(MoshiConverterFactory.create(moshi))
+      .build()
+      .create(E2bApiService::class.java)
+  }
+
+  private val sandboxOkHttpClient: OkHttpClient by lazy {
+    OkHttpClient.Builder()
+      .connectTimeout(15, TimeUnit.SECONDS)
+      .readTimeout(65, TimeUnit.SECONDS)
+      .writeTimeout(30, TimeUnit.SECONDS)
+      .callTimeout(70, TimeUnit.SECONDS)
+      .connectionPool(sharedConnectionPool)
+      .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+      .retryOnConnectionFailure(false)
+      .build()
+  }
+
+  val webSearchRepository: WebSearchRepository by lazy {
+    WebSearchRepository(
+      tavilyApi = tavilyApi,
+      serpApi = serpApi,
+      apiKeyStore = apiKeyStore,
+      preferencesRepository = preferencesRepository,
+    )
+  }
+
+  val codeSandboxRepository: CodeSandboxRepository by lazy {
+    CodeSandboxRepository(
+      e2bApi = e2bApi,
+      okHttpClient = sandboxOkHttpClient,
+      apiKeyStore = apiKeyStore,
+    )
+  }
+
   val database: VedDatabase by lazy { VedDatabase.create(appContext) }
 
   val preferencesRepository: UserPreferencesRepository by lazy {
@@ -137,6 +198,8 @@ class AppContainer(context: Context) {
       preferencesRepository = preferencesRepository,
       supabaseStorageManager = supabaseStorageManager,
       geminiFilesUploader = geminiFilesUploader,
+      webSearchRepository = webSearchRepository,
+      codeSandboxRepository = codeSandboxRepository,
     )
   }
 

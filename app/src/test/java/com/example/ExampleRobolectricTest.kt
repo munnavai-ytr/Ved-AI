@@ -13,6 +13,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -52,13 +54,23 @@ import com.example.data.model.AiProvider
 import com.example.data.model.ChatBackup
 import com.example.data.model.FallbackGeminiModels
 import com.example.data.preferences.UserPreferencesRepository
+import com.example.data.remote.E2bApiService
+import com.example.data.remote.E2bConnectFraming
 import com.example.data.remote.GeminiApiService
 import com.example.data.remote.GeminiModelDto
 import com.example.data.remote.OpenRouterApiService
+import com.example.data.remote.SerpApiService
 import com.example.data.remote.StreamChunk
 import com.example.data.remote.StreamingAiClient
+import com.example.data.remote.TavilyApiService
+import com.example.data.remote.WebSearchResult
 import com.example.data.repository.ChatRepository
+import com.example.data.repository.CodeExecutionRecord
+import com.example.data.repository.CodeSandboxRepository
+import com.example.data.repository.SandboxExpiredException
+import com.example.data.repository.WebSearchRepository
 import com.example.data.security.ApiKeyStore
+import com.example.data.security.ToolApiKey
 import com.example.data.util.AttachmentFailureReason
 import com.example.data.util.AttachmentPrepareResult
 import com.example.data.util.AttachmentProcessor
@@ -73,6 +85,7 @@ import com.example.data.util.SkillCreatorHelper
 import com.example.data.util.SkillMatcher
 import com.example.data.util.SpeechAndTtsUtils
 import com.example.data.util.ThinkingStatusFormatter
+import com.example.data.util.ToolPromptHelper
 import com.example.service.AiGenerationCoordinator
 import com.example.service.GenerationRequest
 import com.example.service.VedNotifications
@@ -82,6 +95,8 @@ import com.example.ui.screens.SkillsScreen
 import com.example.ui.theme.LocalVedColors
 import com.example.ui.viewmodel.MemoryViewModel
 import com.example.ui.viewmodel.SkillsViewModel
+import com.squareup.moshi.Moshi
+import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -99,6 +114,7 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import org.json.JSONObject
 import retrofit2.Retrofit
+import retrofit2.converter.moshi.MoshiConverterFactory
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
@@ -238,6 +254,7 @@ class ExampleRobolectricTest {
           VedDatabase.MIGRATION_3_4,
           VedDatabase.MIGRATION_4_5,
           VedDatabase.MIGRATION_5_6,
+          VedDatabase.MIGRATION_6_7,
         )
         .build()
     try {
@@ -484,6 +501,7 @@ class ExampleRobolectricTest {
           VedDatabase.MIGRATION_3_4,
           VedDatabase.MIGRATION_4_5,
           VedDatabase.MIGRATION_5_6,
+          VedDatabase.MIGRATION_6_7,
         )
         .build()
     try {
@@ -1006,6 +1024,7 @@ class ExampleRobolectricTest {
             VedDatabase.MIGRATION_3_4,
             VedDatabase.MIGRATION_4_5,
             VedDatabase.MIGRATION_5_6,
+            VedDatabase.MIGRATION_6_7,
           )
           .build()
       try {
@@ -1674,6 +1693,7 @@ class ExampleRobolectricTest {
           VedDatabase.MIGRATION_3_4,
           VedDatabase.MIGRATION_4_5,
           VedDatabase.MIGRATION_5_6,
+          VedDatabase.MIGRATION_6_7,
         )
         .build()
     try {
@@ -2704,6 +2724,7 @@ class ExampleRobolectricTest {
           VedDatabase.MIGRATION_3_4,
           VedDatabase.MIGRATION_4_5,
           VedDatabase.MIGRATION_5_6,
+          VedDatabase.MIGRATION_6_7,
         )
         .build()
     try {
@@ -3047,4 +3068,461 @@ class ExampleRobolectricTest {
     composeTestRule.onNodeWithTag("preparing_attachments_indicator").assertIsDisplayed()
     composeTestRule.onNodeWithText("Preparing attachments…").assertIsDisplayed()
   }
+
+  @Test
+  fun `attachment processor handles nested zips rejects over 500 entries and rejects over 50MB`() =
+    runTest {
+      val context = ApplicationProvider.getApplicationContext<Context>()
+      val tempDir = File(context.cacheDir, "zip_rules_test").apply { mkdirs() }
+
+      try {
+        // 1. Nested ZIP skipped gracefully while preserving normal files
+        val nestedZip = File(tempDir, "outer.zip")
+        ZipOutputStream(FileOutputStream(nestedZip)).use { zos ->
+          zos.putNextEntry(ZipEntry("readme.md"))
+          zos.write("# Hello".toByteArray())
+          zos.closeEntry()
+
+          zos.putNextEntry(ZipEntry("inner.zip"))
+          zos.write(byteArrayOf(0x50, 0x4B, 0x03, 0x04))
+          zos.closeEntry()
+        }
+        val nestedResult = AttachmentProcessor.prepareAttachment(context, Uri.fromFile(nestedZip))
+        assertTrue(nestedResult is AttachmentPrepareResult.ZipExtracted)
+        val nestedExtracted = nestedResult as AttachmentPrepareResult.ZipExtracted
+        assertEquals(1, nestedExtracted.attachments.size)
+        assertEquals(1, nestedExtracted.nestedZipCount)
+        assertTrue(nestedExtracted.summaryMessage.contains("Extracted 1 files from outer.zip"))
+
+        // 2. Over 500 files fails cleanly
+        val tooManyZip = File(tempDir, "too_many.zip")
+        ZipOutputStream(FileOutputStream(tooManyZip)).use { zos ->
+          for (i in 1..505) {
+            zos.putNextEntry(ZipEntry("src/f_$i.kt"))
+            zos.write("val x = $i".toByteArray())
+            zos.closeEntry()
+          }
+        }
+        val manyResult = AttachmentProcessor.prepareAttachment(context, Uri.fromFile(tooManyZip))
+        assertTrue(manyResult is AttachmentPrepareResult.Failure)
+        assertTrue((manyResult as AttachmentPrepareResult.Failure).userMessage.contains("500"))
+
+        // 3. Over 50 MB decompressed size fails cleanly
+        val hugeZip = File(tempDir, "huge_payload.zip")
+        ZipOutputStream(FileOutputStream(hugeZip)).use { zos ->
+          zos.putNextEntry(ZipEntry("big1.txt"))
+          val block = ByteArray(1024 * 1024) { 'a'.code.toByte() }
+          repeat(26) { zos.write(block) }
+          zos.closeEntry()
+          zos.putNextEntry(ZipEntry("big2.txt"))
+          repeat(26) { zos.write(block) }
+          zos.closeEntry()
+        }
+        val hugeResult = AttachmentProcessor.prepareAttachment(context, Uri.fromFile(hugeZip))
+        assertTrue(hugeResult is AttachmentPrepareResult.Failure)
+        assertTrue((hugeResult as AttachmentPrepareResult.Failure).userMessage.contains("50 MB"))
+      } finally {
+        tempDir.deleteRecursively()
+      }
+    }
+
+  @Test
+  fun `tool prompt helper parses web search and run code tags and strips streaming prefixes`() {
+    assertEquals(
+      "latest kotlin release",
+      ToolPromptHelper.parseSoleWebSearchTag("[WEB_SEARCH: latest kotlin release]"),
+    )
+    assertNull(
+      ToolPromptHelper.parseSoleWebSearchTag("Sure!\n[WEB_SEARCH: latest kotlin release]")
+    )
+
+    val parsedPy =
+      ToolPromptHelper.parseSoleRunCodeTag(
+        """
+        [RUN_CODE lang="python"]
+        print(2 + 2)
+        [/RUN_CODE]
+        """.trimIndent()
+      )
+    assertEquals("python", parsedPy?.language)
+    assertEquals("print(2 + 2)", parsedPy?.code)
+
+    val parsedNode =
+      ToolPromptHelper.parseSoleRunCodeTag(
+        """
+        [RUN_CODE lang="javascript"]
+        console.log(42)
+        [/RUN_CODE]
+        """.trimIndent()
+      )
+    assertEquals("node", parsedNode?.language)
+    assertEquals("console.log(42)", parsedNode?.code)
+
+    assertEquals("", ToolPromptHelper.stripStreamingToolTags("[WEB_SEARCH: weather"))
+    assertEquals("", ToolPromptHelper.stripStreamingToolTags("[RUN_CODE lang=\"python\"]\nprint(1)"))
+    assertEquals("Normal answer", ToolPromptHelper.stripStreamingToolTags("Normal answer"))
+  }
+
+  @Test
+  fun `web search repository auto mode falls back from failing tavily to serpapi`() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val prefs = UserPreferencesRepository(context)
+    val keyStore =
+      object : ApiKeyStore(context) {
+        override suspend fun getToolKey(tool: ToolApiKey): String =
+          when (tool) {
+            ToolApiKey.TAVILY -> "tvly-test-key"
+            ToolApiKey.SERP_API -> "serp-test-key"
+            ToolApiKey.E2B -> ""
+          }
+
+        override suspend fun hasToolKey(tool: ToolApiKey): Boolean =
+          tool == ToolApiKey.TAVILY || tool == ToolApiKey.SERP_API
+      }
+    prefs.setPreferredSearchProvider("auto")
+
+    val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
+    val interceptor = Interceptor { chain ->
+      val req = chain.request()
+      if (req.url.host.contains("tavily")) {
+        Response.Builder()
+          .request(req)
+          .protocol(Protocol.HTTP_1_1)
+          .code(500)
+          .message("Server Error")
+          .body("{}".toResponseBody("application/json".toMediaType()))
+          .build()
+      } else {
+        val body =
+          """
+          {
+            "organic_results": [
+              {
+                "title": "Kotlin Docs",
+                "link": "https://kotlinlang.org/docs/home.html",
+                "snippet": "Official Kotlin language documentation."
+              }
+            ]
+          }
+          """.trimIndent()
+        Response.Builder()
+          .request(req)
+          .protocol(Protocol.HTTP_1_1)
+          .code(200)
+          .message("OK")
+          .body(body.toResponseBody("application/json".toMediaType()))
+          .build()
+      }
+    }
+    val client = OkHttpClient.Builder().addInterceptor(interceptor).build()
+    val tavilyApi =
+      Retrofit.Builder()
+        .baseUrl("https://api.tavily.com/")
+        .client(client)
+        .addConverterFactory(MoshiConverterFactory.create(moshi))
+        .build()
+        .create(TavilyApiService::class.java)
+    val serpApi =
+      Retrofit.Builder()
+        .baseUrl("https://serpapi.com/")
+        .client(client)
+        .addConverterFactory(MoshiConverterFactory.create(moshi))
+        .build()
+        .create(SerpApiService::class.java)
+
+    val repo = WebSearchRepository(tavilyApi, serpApi, keyStore, prefs)
+    val result = repo.search("kotlin documentation")
+    assertTrue(result.isSuccess)
+    val items = result.getOrThrow()
+    assertEquals(1, items.size)
+    assertEquals("Kotlin Docs", items.first().title)
+    assertEquals("https://kotlinlang.org/docs/home.html", items.first().url)
+  }
+
+  @Test
+  fun `e2b connect framing and code sandbox repository execute and handle expiry`() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val keyStore =
+      object : ApiKeyStore(context) {
+        override suspend fun getToolKey(tool: ToolApiKey): String =
+          if (tool == ToolApiKey.E2B) "e2b-test-key" else ""
+
+        override suspend fun hasToolKey(tool: ToolApiKey): Boolean = tool == ToolApiKey.E2B
+      }
+
+    val stdoutB64 = android.util.Base64.encodeToString("hello sandbox\n".toByteArray(), android.util.Base64.NO_WRAP)
+    val frame1 =
+      E2bConnectFraming.encodeFrame(
+        """{"event":{"data":{"stdout":"$stdoutB64"}}}"""
+      )
+    val frame2 =
+      E2bConnectFraming.encodeFrame(
+        """{"event":{"end":{"exitCode":0}}}"""
+      )
+    val endFrame =
+      E2bConnectFraming.encodeFrame("""{}""", flags = E2bConnectFraming.FLAG_END_STREAM)
+    val combinedResponse = frame1 + frame2 + endFrame
+
+    val parsed = E2bConnectFraming.parseProcessStartResponse(combinedResponse)
+    assertEquals("hello sandbox", parsed.stdout)
+    assertEquals(0, parsed.exitCode)
+
+    val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
+    var expireNextConnect = false
+    val interceptor = Interceptor { chain ->
+      val req = chain.request()
+      val path = req.url.encodedPath
+      when {
+        req.url.host == "api.e2b.app" && path == "/sandboxes" -> {
+          Response.Builder()
+            .request(req)
+            .protocol(Protocol.HTTP_1_1)
+            .code(200)
+            .message("OK")
+            .body(
+              """{"sandboxID":"sbx_123","domain":"e2b.app","envdAccessToken":"tok_abc"}"""
+                .toResponseBody("application/json".toMediaType())
+            )
+            .build()
+        }
+        req.url.host == "api.e2b.app" && path.endsWith("/timeout") -> {
+          Response.Builder()
+            .request(req)
+            .protocol(Protocol.HTTP_1_1)
+            .code(if (expireNextConnect) 404 else 204)
+            .message("Status")
+            .body(ByteArray(0).toResponseBody(null))
+            .build()
+        }
+        req.url.host == "api.e2b.app" && path.endsWith("/connect") -> {
+          Response.Builder()
+            .request(req)
+            .protocol(Protocol.HTTP_1_1)
+            .code(if (expireNextConnect) 404 else 200)
+            .message("Status")
+            .body(
+              (if (expireNextConnect) "{}" else """{"sandboxID":"sbx_123","domain":"e2b.app"}""")
+                .toResponseBody("application/json".toMediaType())
+            )
+            .build()
+        }
+        path.endsWith("/process.Process/Start") -> {
+          Response.Builder()
+            .request(req)
+            .protocol(Protocol.HTTP_1_1)
+            .code(200)
+            .message("OK")
+            .body(combinedResponse.toResponseBody(E2bConnectFraming.CONTENT_TYPE_CONNECT_JSON.toMediaType()))
+            .build()
+        }
+        else -> {
+          Response.Builder()
+            .request(req)
+            .protocol(Protocol.HTTP_1_1)
+            .code(404)
+            .message("Not Found")
+            .body(ByteArray(0).toResponseBody(null))
+            .build()
+        }
+      }
+    }
+
+    val okClient = OkHttpClient.Builder().addInterceptor(interceptor).build()
+    val e2bApi =
+      Retrofit.Builder()
+        .baseUrl("https://api.e2b.app/")
+        .client(okClient)
+        .addConverterFactory(MoshiConverterFactory.create(moshi))
+        .build()
+        .create(E2bApiService::class.java)
+
+    val repo = CodeSandboxRepository(e2bApi, okClient, keyStore)
+    val execRes = repo.executeCode(sessionId = null, language = "python", code = "print('hello sandbox')")
+    assertTrue(execRes.isSuccess)
+    assertEquals("sbx_123", execRes.getOrThrow().sandboxId)
+    assertEquals("hello sandbox", execRes.getOrThrow().stdout)
+
+    expireNextConnect = true
+    val expiredRes = repo.executeCode(sessionId = "sbx_123", language = "python", code = "print(1)")
+    assertTrue(expiredRes.isFailure)
+    assertTrue(expiredRes.exceptionOrNull() is SandboxExpiredException)
+  }
+
+  @Test
+  fun `chat message item renders web search sources pill and sandbox execution card`() {
+    val sourcesJson =
+      ToolPromptHelper.encodeWebSearchSources(
+        listOf(
+          WebSearchResult(
+            title = "Android Developers",
+            url = "https://developer.android.com",
+            snippet = "Build modern Android apps.",
+          )
+        )
+      )
+    val sandboxJson =
+      ToolPromptHelper.encodeCodeExecutionRecord(
+        CodeExecutionRecord(
+          language = "python",
+          code = "print(6 * 7)",
+          stdout = "42",
+          stderr = "",
+          exitCode = 0,
+          sandboxId = "sbx_99",
+        )
+      )
+
+    val msg =
+      MessageEntity(
+        id = "m-tools",
+        conversationId = "c-tools",
+        role = MessageEntity.ROLE_ASSISTANT,
+        content = "The result is 42.",
+        createdAt = 1_000L,
+        usedWebSearch = true,
+        usedCodeExecution = true,
+        webSearchSourcesJson = sourcesJson,
+        codeExecutionJson = sandboxJson,
+      )
+
+    composeTestRule.setContent {
+      VedTheme(themeMode = ThemeMode.LIGHT) {
+        ChatMessageItem(
+          message = msg,
+          displayContent = msg.content,
+          isStreaming = false,
+          isLastAssistantMessage = true,
+          onRegenerate = {},
+        )
+      }
+    }
+
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("sandbox_execution_card").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("sandbox_execution_badge").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("sandbox_terminal_output").assertIsDisplayed()
+    composeTestRule.onNodeWithText("42").assertIsDisplayed()
+
+    composeTestRule.onNodeWithTag("web_search_pill").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("web_search_pill").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("web_search_source_0").assertIsDisplayed()
+    composeTestRule.onNodeWithText("https://developer.android.com").assertIsDisplayed()
+  }
+
+  @Test
+  fun `room migration 6 to 7 adds activeSandboxId and tool columns preserving existing rows`() =
+    runTest {
+      val context = ApplicationProvider.getApplicationContext<Context>()
+      val dbName = "migration_6_to_7_test.db"
+      context.deleteDatabase(dbName)
+
+      val helper =
+        FrameworkSQLiteOpenHelperFactory()
+          .create(
+            SupportSQLiteOpenHelper.Configuration.builder(context)
+              .name(dbName)
+              .callback(
+                object : SupportSQLiteOpenHelper.Callback(6) {
+                  override fun onCreate(db: SupportSQLiteDatabase) {
+                    db.execSQL(
+                      "CREATE TABLE IF NOT EXISTS `folders` (`id` TEXT NOT NULL, `name` TEXT NOT NULL, `colorTag` TEXT, `createdAt` INTEGER NOT NULL, PRIMARY KEY(`id`))"
+                    )
+                    db.execSQL(
+                      "CREATE TABLE IF NOT EXISTS `conversations` (`id` TEXT NOT NULL, `title` TEXT NOT NULL, `provider` TEXT NOT NULL, `modelId` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, `isPinned` INTEGER NOT NULL DEFAULT 0, `folderId` TEXT, `branchedFromConversationId` TEXT, PRIMARY KEY(`id`), FOREIGN KEY(`folderId`) REFERENCES `folders`(`id`) ON UPDATE NO ACTION ON DELETE SET NULL)"
+                    )
+                    db.execSQL(
+                      "CREATE INDEX IF NOT EXISTS `index_conversations_folderId` ON `conversations` (`folderId`)"
+                    )
+                    db.execSQL(
+                      "CREATE INDEX IF NOT EXISTS `index_conversations_isPinned_updatedAt` ON `conversations` (`isPinned`, `updatedAt`)"
+                    )
+                    db.execSQL(
+                      "CREATE INDEX IF NOT EXISTS `index_conversations_title` ON `conversations` (`title`)"
+                    )
+                    db.execSQL(
+                      "CREATE TABLE IF NOT EXISTS `messages` (`id` TEXT NOT NULL, `conversationId` TEXT NOT NULL, `role` TEXT NOT NULL, `content` TEXT NOT NULL, `modelId` TEXT, `createdAt` INTEGER NOT NULL, `isError` INTEGER NOT NULL, `imageUri` TEXT, `promptTokens` INTEGER, `completionTokens` INTEGER, `activeSkillName` TEXT, PRIMARY KEY(`id`), FOREIGN KEY(`conversationId`) REFERENCES `conversations`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)"
+                    )
+                    db.execSQL(
+                      "CREATE INDEX IF NOT EXISTS `index_messages_conversationId_createdAt` ON `messages` (`conversationId`, `createdAt`)"
+                    )
+                    db.execSQL(
+                      "CREATE TABLE IF NOT EXISTS `message_attachments` (`id` TEXT NOT NULL, `messageId` TEXT NOT NULL, `type` TEXT NOT NULL, `displayName` TEXT NOT NULL, `mimeType` TEXT NOT NULL, `localPath` TEXT NOT NULL, `sizeBytes` INTEGER NOT NULL, `storageUrl` TEXT, `uploadStatus` TEXT, `geminiFileUri` TEXT, `geminiFileUploadedAt` INTEGER, PRIMARY KEY(`id`), FOREIGN KEY(`messageId`) REFERENCES `messages`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)"
+                    )
+                    db.execSQL(
+                      "CREATE INDEX IF NOT EXISTS `index_message_attachments_messageId` ON `message_attachments` (`messageId`)"
+                    )
+                    db.execSQL(
+                      "CREATE TABLE IF NOT EXISTS `memories` (`id` TEXT NOT NULL, `content` TEXT NOT NULL, `category` TEXT NOT NULL, `source` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`id`))"
+                    )
+                    db.execSQL(
+                      "CREATE INDEX IF NOT EXISTS `index_memories_updatedAt` ON `memories` (`updatedAt`)"
+                    )
+                    db.execSQL(
+                      "CREATE INDEX IF NOT EXISTS `index_memories_content` ON `memories` (`content`)"
+                    )
+                    db.execSQL(
+                      "CREATE TABLE IF NOT EXISTS `skills` (`id` TEXT NOT NULL, `name` TEXT NOT NULL, `description` TEXT NOT NULL, `skillMarkdown` TEXT NOT NULL, `isEnabled` INTEGER NOT NULL, `source` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`id`))"
+                    )
+                    db.execSQL(
+                      "CREATE INDEX IF NOT EXISTS `index_skills_updatedAt` ON `skills` (`updatedAt`)"
+                    )
+                    db.execSQL(
+                      "CREATE INDEX IF NOT EXISTS `index_skills_isEnabled_updatedAt` ON `skills` (`isEnabled`, `updatedAt`)"
+                    )
+                    db.execSQL(
+                      "CREATE INDEX IF NOT EXISTS `index_skills_name` ON `skills` (`name`)"
+                    )
+                    db.execSQL(
+                      "CREATE TABLE IF NOT EXISTS `skill_files` (`id` TEXT NOT NULL, `skillId` TEXT NOT NULL, `fileName` TEXT NOT NULL, `content` TEXT NOT NULL, PRIMARY KEY(`id`), FOREIGN KEY(`skillId`) REFERENCES `skills`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)"
+                    )
+                    db.execSQL(
+                      "CREATE INDEX IF NOT EXISTS `index_skill_files_skillId` ON `skill_files` (`skillId`)"
+                    )
+                    db.execSQL(
+                      "INSERT INTO `conversations` (`id`,`title`,`provider`,`modelId`,`createdAt`,`updatedAt`,`isPinned`) VALUES ('c6','Old chat','gemini','gemini-2.5-flash',100,200,0)"
+                    )
+                    db.execSQL(
+                      "INSERT INTO `messages` (`id`,`conversationId`,`role`,`content`,`modelId`,`createdAt`,`isError`) VALUES ('m6','c6','assistant','Prior answer','gemini-2.5-flash',150,0)"
+                    )
+                  }
+
+                  override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+                }
+              )
+              .build()
+          )
+      helper.writableDatabase.close()
+      helper.close()
+
+      val migratedDb =
+        Room.databaseBuilder(context, VedDatabase::class.java, dbName)
+          .addMigrations(
+            VedDatabase.MIGRATION_1_2,
+            VedDatabase.MIGRATION_2_3,
+            VedDatabase.MIGRATION_3_4,
+            VedDatabase.MIGRATION_4_5,
+            VedDatabase.MIGRATION_5_6,
+            VedDatabase.MIGRATION_6_7,
+          )
+          .build()
+      try {
+        val chatDao = migratedDb.chatDao()
+        val conv = chatDao.getConversation("c6")
+        assertEquals("Old chat", conv?.title)
+        assertNull(conv?.activeSandboxId)
+
+        chatDao.updateConversationSandboxId("c6", "sbx_persisted", 300L)
+        assertEquals("sbx_persisted", chatDao.getConversation("c6")?.activeSandboxId)
+
+        val msg = chatDao.getMessagesSync("c6").first()
+        assertFalse(msg.usedWebSearch)
+        assertFalse(msg.usedCodeExecution)
+        assertNull(msg.webSearchSourcesJson)
+        assertNull(msg.codeExecutionJson)
+      } finally {
+        migratedDb.close()
+        context.deleteDatabase(dbName)
+      }
+    }
 }

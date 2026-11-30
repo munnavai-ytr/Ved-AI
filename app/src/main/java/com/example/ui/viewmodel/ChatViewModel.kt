@@ -88,6 +88,9 @@ data class ChatUiState(
   val isCodeMode: Boolean = false,
   val showCodeModeSuggestion: Boolean = false,
   val isPreparingAttachments: Boolean = false,
+  val activeSandboxId: String? = null,
+  val isCodeExecutionActive: Boolean = false,
+  val showSandboxDisclaimerDialog: Boolean = false,
 ) {
   val pinnedSkill: SkillEntity?
     get() = pinnedSkillId?.let { id -> enabledSkills.firstOrNull { it.id == id } }
@@ -95,6 +98,8 @@ data class ChatUiState(
 
 sealed interface ChatUiEvent {
   data class ShowMessage(val message: String) : ChatUiEvent
+
+  data class SandboxError(val conversationId: String, val message: String) : ChatUiEvent
 
   data class ConversationDeleted(val backup: DeletedConversationBackup) : ChatUiEvent
 
@@ -134,6 +139,7 @@ class ChatViewModel(
   private val _isCodeMode = MutableStateFlow(false)
   private val _showCodeModeSuggestion = MutableStateFlow(false)
   private val _isPreparingAttachments = MutableStateFlow(false)
+  private val _showSandboxDisclaimerDialog = MutableStateFlow(false)
   private var codeModeSuggestedInSession = false
   private val uploadJobs = mutableMapOf<String, Job>()
   private val uploadSemaphore = Semaphore(permits = 3)
@@ -156,6 +162,15 @@ class ChatViewModel(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = true,
+      )
+
+  private val hasE2bKeyFlow: StateFlow<Boolean> =
+    repository.keyVersionFlow
+      .map { repository.hasE2bKey() }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = false,
       )
 
   private val allConversationsFlow =
@@ -227,6 +242,18 @@ class ChatViewModel(
         }
       }
     }
+    viewModelScope.launch {
+      generationCoordinator.toolNotice.collect { notice ->
+        when (notice) {
+          is com.example.service.ToolNoticeEvent.Message ->
+            _events.tryEmit(ChatUiEvent.ShowMessage(notice.message))
+          is com.example.service.ToolNoticeEvent.SandboxError ->
+            _events.tryEmit(ChatUiEvent.SandboxError(notice.conversationId, notice.message))
+          is com.example.service.ToolNoticeEvent.ShowSandboxDisclaimer ->
+            _showSandboxDisclaimerDialog.value = true
+        }
+      }
+    }
   }
 
   private val foldersFlow =
@@ -253,16 +280,21 @@ class ChatViewModel(
       combine(
         generationCoordinator.suggestedReplies,
         generationCoordinator.createdSkillBanner,
-        _isCodeMode,
-        _showCodeModeSuggestion,
-        _isPreparingAttachments,
-      ) { suggested, createdBanner, codeMode, suggestCodeMode, preparingAttachments ->
-        ComposerExtras(
-          suggested,
-          createdBanner,
+        combine(_isCodeMode, _showCodeModeSuggestion, _isPreparingAttachments, _showSandboxDisclaimerDialog) {
           codeMode,
           suggestCodeMode,
           preparingAttachments,
+          showDisclaimer ->
+          CodeUiFlags(codeMode, suggestCodeMode, preparingAttachments, showDisclaimer)
+        },
+      ) { suggested, createdBanner, codeFlags ->
+        ComposerExtras(
+          suggestedReplies = suggested,
+          createdSkillBanner = createdBanner,
+          isCodeMode = codeFlags.isCodeMode,
+          showCodeModeSuggestion = codeFlags.showCodeModeSuggestion,
+          isPreparingAttachments = codeFlags.isPreparingAttachments,
+          showSandboxDisclaimerDialog = codeFlags.showSandboxDisclaimerDialog,
         )
       },
     ) { genTriple, editingId, attachments, pinnedSkillId, extras ->
@@ -278,12 +310,17 @@ class ChatViewModel(
         isCodeMode = extras.isCodeMode,
         showCodeModeSuggestion = extras.showCodeModeSuggestion,
         isPreparingAttachments = extras.isPreparingAttachments,
+        showSandboxDisclaimerDialog = extras.showSandboxDisclaimerDialog,
       )
     }
 
   private val engineMetaFlow =
-    combine(preferencesFlow, hasActiveApiKeyFlow, enabledSkillsFlow) { prefs, hasKey, skills ->
-      EngineMeta(prefs, hasKey, skills)
+    combine(preferencesFlow, hasActiveApiKeyFlow, hasE2bKeyFlow, enabledSkillsFlow) {
+      prefs,
+      hasKey,
+      hasE2bKey,
+      skills ->
+      EngineMeta(prefs, hasKey, hasE2bKey, skills)
     }
 
   private val conversationListsFlow =
@@ -373,6 +410,10 @@ class ChatViewModel(
           isCodeMode = composer.isCodeMode,
           showCodeModeSuggestion = composer.showCodeModeSuggestion,
           isPreparingAttachments = composer.isPreparingAttachments,
+          activeSandboxId = activeConv?.activeSandboxId,
+          isCodeExecutionActive =
+            composer.isCodeMode && engineMeta.prefs.codeExecutionEnabled && engineMeta.hasE2bKey,
+          showSandboxDisclaimerDialog = composer.showSandboxDisclaimerDialog,
         )
       }
       .stateIn(
@@ -407,6 +448,24 @@ class ChatViewModel(
   fun dismissCodeModeSuggestion() {
     codeModeSuggestedInSession = true
     _showCodeModeSuggestion.value = false
+  }
+
+  fun dismissSandboxDisclaimer() {
+    _showSandboxDisclaimerDialog.value = false
+  }
+
+  fun resetSandbox(conversationId: String? = _activeConversationId.value) {
+    val convId = conversationId ?: return
+    viewModelScope.launch {
+      repository
+        .resetConversationSandbox(convId)
+        .onSuccess {
+          _events.tryEmit(ChatUiEvent.ShowMessage("Sandbox session reset"))
+        }
+        .onFailure { err ->
+          _events.tryEmit(ChatUiEvent.ShowMessage(err.message ?: "Could not reset sandbox"))
+        }
+    }
   }
 
   fun appendVoiceTranscript(transcript: String) {
@@ -477,6 +536,7 @@ class ChatViewModel(
         var currentList = _pendingAttachments.value
         var firstError: String? = null
         var firstInfo: String? = null
+        var sawNestedZip = false
         for (uri in uris) {
           when (val result = repository.prepareAttachment(uri, currentList)) {
             is AttachmentPrepareResult.Success -> {
@@ -505,6 +565,9 @@ class ChatViewModel(
               if (firstInfo == null) {
                 firstInfo = result.summaryMessage
               }
+              if (result.nestedZipCount > 0) {
+                sawNestedZip = true
+              }
               if (result.isPrimarilyCode && !_isCodeMode.value && !codeModeSuggestedInSession) {
                 codeModeSuggestedInSession = true
                 _showCodeModeSuggestion.value = true
@@ -521,6 +584,9 @@ class ChatViewModel(
           _events.tryEmit(ChatUiEvent.ShowMessage(firstError))
         } else if (firstInfo != null) {
           _events.tryEmit(ChatUiEvent.ShowMessage(firstInfo))
+        }
+        if (sawNestedZip) {
+          _events.tryEmit(ChatUiEvent.ShowMessage("Nested ZIP files are not supported"))
         }
       } finally {
         _isPreparingAttachments.value = false
@@ -691,8 +757,13 @@ class ChatViewModel(
 
       val prepStartMs = System.nanoTime() / 1_000_000L
       val codeModeActive = _isCodeMode.value
+      val canUseSandbox = codeModeActive && prefs.codeExecutionEnabled && repository.hasE2bKey()
       val codeModeInstruction =
-        if (codeModeActive) CodeModeHelper.CODE_MODE_SYSTEM_INSTRUCTION else ""
+        when {
+          canUseSandbox -> CodeModeHelper.CODE_MODE_WITH_SANDBOX_SYSTEM_INSTRUCTION
+          codeModeActive -> CodeModeHelper.CODE_MODE_SYSTEM_INSTRUCTION
+          else -> ""
+        }
 
       val prepared =
         coroutineScope {
@@ -723,19 +794,23 @@ class ChatViewModel(
 
               val firstTurn = existingId == null || repository.getMessagesSync(existingId).isEmpty()
               val convTitle: String
+              val convSandboxId: String?
               val convId =
                 if (existingId != null) {
                   repository.updateConversationEngine(existingId, provider, modelId)
+                  val existingConv = repository.getConversation(existingId)
+                  convSandboxId = existingConv?.activeSandboxId
                   if (firstTurn) {
                     convTitle = buildPreliminaryTitle(titleSource)
                     repository.updateConversationTitle(existingId, convTitle)
                   } else {
-                    convTitle = repository.getConversationTitle(existingId) ?: "Chat"
+                    convTitle = existingConv?.title ?: "Chat"
                   }
                   existingId
                 } else {
                   convTitle = buildPreliminaryTitle(titleSource)
                   val created = repository.createConversation(provider, modelId, convTitle)
+                  convSandboxId = created.activeSandboxId
                   _activeConversationId.value = created.id
                   created.id
                 }
@@ -746,32 +821,34 @@ class ChatViewModel(
                 attachments = attachmentsToSend,
               )
               val withAttachments = repository.getMessagesWithAttachmentsSync(convId)
-              Triple(convId, convTitle, Pair(firstTurn, withAttachments))
+              PreparedDbState(convId, convTitle, firstTurn, convSandboxId, withAttachments)
             }
 
-          val (convId, convTitle, turnAndMessages) = dbPrepDeferred.await()
-          val (firstTurn, withAttachments) = turnAndMessages
+          val dbState = dbPrepDeferred.await()
           val memoryContext = memoryDeferred.await()
           val skillContext = skillDeferred.await()
           val prepMs = (System.nanoTime() / 1_000_000L) - prepStartMs
 
           GenerationRequest(
-            conversationId = convId,
-            conversationTitle = convTitle,
+            conversationId = dbState.conversationId,
+            conversationTitle = dbState.conversationTitle,
             provider = provider,
             modelId = modelId,
-            history = withAttachments.map { it.message },
-            attachmentsByMessageId = withAttachments.associate { it.message.id to it.attachments },
+            history = dbState.withAttachments.map { it.message },
+            attachmentsByMessageId = dbState.withAttachments.associate { it.message.id to it.attachments },
             systemPrompt = prefs.systemPrompt,
             memoryContext = memoryContext,
             skillsIndexBlock = skillContext.skillsIndexBlock,
             activeSkillBlock = skillContext.activeSkillBlock,
             activeSkillName = skillContext.activeSkillName,
             activeSkillId = skillContext.activeSkillId,
-            shouldAutoTitle = firstTurn,
+            shouldAutoTitle = dbState.firstTurn,
             firstUserPrompt = titleSource,
             includeSuggestedReplies = prefs.showSuggestedReplies,
             codeModeInstruction = codeModeInstruction,
+            webSearchEnabled = prefs.webSearchEnabled,
+            codeExecutionEnabled = prefs.codeExecutionEnabled,
+            activeSandboxId = dbState.activeSandboxId,
             prepMs = prepMs,
           )
         }
@@ -807,8 +884,14 @@ class ChatViewModel(
         currentMessages.lastOrNull { it.message.role == MessageEntity.ROLE_USER }?.message?.content
           .orEmpty()
       val prepStartMs = System.nanoTime() / 1_000_000L
+      val codeModeActive = _isCodeMode.value
+      val canUseSandbox = codeModeActive && prefs.codeExecutionEnabled && repository.hasE2bKey()
       val codeModeInstruction =
-        if (_isCodeMode.value) CodeModeHelper.CODE_MODE_SYSTEM_INSTRUCTION else ""
+        when {
+          canUseSandbox -> CodeModeHelper.CODE_MODE_WITH_SANDBOX_SYSTEM_INSTRUCTION
+          codeModeActive -> CodeModeHelper.CODE_MODE_SYSTEM_INSTRUCTION
+          else -> ""
+        }
 
       val prepared =
         coroutineScope {
@@ -831,11 +914,12 @@ class ChatViewModel(
               repository.deleteMessage(lastAssistant.id)
               repository.updateConversationEngine(conversationId, provider, modelId)
               val withAttachments = repository.getMessagesWithAttachmentsSync(conversationId)
-              val title = repository.getConversationTitle(conversationId) ?: "Chat"
-              withAttachments to title
+              val conv = repository.getConversation(conversationId)
+              val title = conv?.title ?: "Chat"
+              Triple(withAttachments, title, conv?.activeSandboxId)
             }
 
-          val (withAttachments, conversationTitle) = dbPrepDeferred.await()
+          val (withAttachments, conversationTitle, convSandboxId) = dbPrepDeferred.await()
           val memoryContext = memoryDeferred.await()
           val skillContext = skillDeferred.await()
           val updatedHistory = withAttachments.map { it.message }
@@ -863,6 +947,9 @@ class ChatViewModel(
             firstUserPrompt = firstPrompt,
             includeSuggestedReplies = prefs.showSuggestedReplies,
             codeModeInstruction = codeModeInstruction,
+            webSearchEnabled = prefs.webSearchEnabled,
+            codeExecutionEnabled = prefs.codeExecutionEnabled,
+            activeSandboxId = convSandboxId,
             prepMs = prepMs,
           )
         }
@@ -975,12 +1062,28 @@ class ChatViewModel(
     val folders: List<FolderEntity>,
   )
 
+  private data class PreparedDbState(
+    val conversationId: String,
+    val conversationTitle: String,
+    val firstTurn: Boolean,
+    val activeSandboxId: String?,
+    val withAttachments: List<MessageWithAttachments>,
+  )
+
+  private data class CodeUiFlags(
+    val isCodeMode: Boolean,
+    val showCodeModeSuggestion: Boolean,
+    val isPreparingAttachments: Boolean,
+    val showSandboxDisclaimerDialog: Boolean,
+  )
+
   private data class ComposerExtras(
     val suggestedReplies: SuggestedRepliesState,
     val createdSkillBanner: CreatedSkillBannerState?,
     val isCodeMode: Boolean,
     val showCodeModeSuggestion: Boolean,
     val isPreparingAttachments: Boolean,
+    val showSandboxDisclaimerDialog: Boolean,
   )
 
   private data class ComposerMeta(
@@ -995,11 +1098,13 @@ class ChatViewModel(
     val isCodeMode: Boolean,
     val showCodeModeSuggestion: Boolean,
     val isPreparingAttachments: Boolean,
+    val showSandboxDisclaimerDialog: Boolean,
   )
 
   private data class EngineMeta(
     val prefs: UserPreferences,
     val hasKey: Boolean,
+    val hasE2bKey: Boolean,
     val enabledSkills: List<SkillEntity>,
   )
 

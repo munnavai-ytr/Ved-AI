@@ -28,8 +28,10 @@ import com.example.data.remote.OpenRouterApiService
 import com.example.data.remote.StreamChunk
 import com.example.data.remote.StreamingAiClient
 import com.example.data.remote.SupabaseStorageManager
+import com.example.data.remote.WebSearchResult
 import com.example.data.security.ApiKeyStore
 import com.example.data.security.KeySource
+import com.example.data.security.ToolApiKey
 import com.example.data.util.AttachmentPrepareResult
 import com.example.data.util.AttachmentProcessor
 import com.example.data.util.AttachmentTypes
@@ -96,6 +98,8 @@ class ChatRepository(
   private val supabaseStorageManager: SupabaseStorageManager =
     SupabaseStorageManager(preferencesRepository),
   private val geminiFilesUploader: GeminiFilesUploader? = null,
+  private val webSearchRepository: WebSearchRepository? = null,
+  private val codeSandboxRepository: CodeSandboxRepository? = null,
 ) {
 
   private val backupJson = Json {
@@ -431,6 +435,71 @@ class ChatRepository(
 
   suspend fun clearOverrideKey(provider: AiProvider) = apiKeyStore.clearOverrideKey(provider)
 
+  suspend fun hasToolKey(tool: ToolApiKey): Boolean = apiKeyStore.hasToolKey(tool)
+
+  suspend fun setToolKey(tool: ToolApiKey, rawKey: String) = apiKeyStore.setToolKey(tool, rawKey)
+
+  suspend fun clearToolKey(tool: ToolApiKey) = apiKeyStore.clearToolKey(tool)
+
+  suspend fun hasAnySearchKey(): Boolean =
+    apiKeyStore.hasToolKey(ToolApiKey.TAVILY) || apiKeyStore.hasToolKey(ToolApiKey.SERP_API)
+
+  suspend fun hasE2bKey(): Boolean = apiKeyStore.hasToolKey(ToolApiKey.E2B)
+
+  suspend fun wasCodeExecutionDisclaimerShown(): Boolean =
+    getCurrentPreferences().codeExecutionDisclaimerShown
+
+  suspend fun markCodeExecutionDisclaimerShown() {
+    preferencesRepository.setCodeExecutionDisclaimerShown(true)
+  }
+
+  suspend fun searchWeb(query: String): Result<List<WebSearchResult>> =
+    webSearchRepository?.search(query)
+      ?: Result.failure(IllegalStateException("Web search service is unavailable."))
+
+  suspend fun executeCodeInSandbox(
+    conversationId: String,
+    sessionId: String?,
+    language: String,
+    code: String,
+  ): Result<CodeExecutionResult> {
+    val repo =
+      codeSandboxRepository
+        ?: return Result.failure(IllegalStateException("Code sandbox service is unavailable."))
+    val res = repo.executeCode(sessionId = sessionId, language = language, code = code)
+    res
+      .onSuccess { exec ->
+        if (exec.sandboxId.isNotBlank() && exec.sandboxId != sessionId) {
+          chatDao.updateConversationSandboxId(
+            conversationId = conversationId,
+            sandboxId = exec.sandboxId,
+            updatedAt = System.currentTimeMillis(),
+          )
+        }
+      }
+      .onFailure { err ->
+        if (err is SandboxExpiredException) {
+          chatDao.updateConversationSandboxId(
+            conversationId = conversationId,
+            sandboxId = null,
+            updatedAt = System.currentTimeMillis(),
+          )
+        }
+      }
+    return res
+  }
+
+  suspend fun resetConversationSandbox(conversationId: String): Result<Unit> {
+    val conv = chatDao.getConversation(conversationId)
+    val sandboxId = conv?.activeSandboxId
+    chatDao.updateConversationSandboxId(
+      conversationId = conversationId,
+      sandboxId = null,
+      updatedAt = System.currentTimeMillis(),
+    )
+    return codeSandboxRepository?.resetSandbox(sandboxId) ?: Result.success(Unit)
+  }
+
   suspend fun getCurrentPreferences(): UserPreferences = preferencesFlow.first()
 
   suspend fun prepareChatImage(uri: Uri): String? = ImageProcessor.prepareChatImage(appContext, uri)
@@ -582,6 +651,10 @@ class ChatRepository(
     promptTokens: Int? = null,
     completionTokens: Int? = null,
     activeSkillName: String? = null,
+    usedWebSearch: Boolean = false,
+    usedCodeExecution: Boolean = false,
+    webSearchSourcesJson: String? = null,
+    codeExecutionJson: String? = null,
   ) {
     chatDao.updateMessageResult(
       messageId = messageId,
@@ -590,6 +663,10 @@ class ChatRepository(
       promptTokens = promptTokens,
       completionTokens = completionTokens,
       activeSkillName = activeSkillName,
+      usedWebSearch = usedWebSearch,
+      usedCodeExecution = usedCodeExecution,
+      webSearchSourcesJson = webSearchSourcesJson,
+      codeExecutionJson = codeExecutionJson,
     )
     chatDao.touchConversation(conversationId, System.currentTimeMillis())
   }
@@ -706,6 +783,8 @@ class ChatRepository(
     activeSkillBlock: String = "",
     attachmentsByMessageId: Map<String, List<MessageAttachmentEntity>> = emptyMap(),
     codeModeInstruction: String = "",
+    webSearchInstruction: String = "",
+    codeExecutionInstruction: String = "",
     prepMs: Long = 0L,
   ): Flow<StreamChunk> = flow {
     val binaryBase64ByPath = mutableMapOf<String, String>()
@@ -893,6 +972,8 @@ class ChatRepository(
         textContentByPath = textContentByPath,
         geminiFileUriByPath = geminiFileUriByPath,
         codeModeInstruction = codeModeInstruction,
+        webSearchInstruction = webSearchInstruction,
+        codeExecutionInstruction = codeExecutionInstruction,
         prepMs = prepMs,
       )
     )
