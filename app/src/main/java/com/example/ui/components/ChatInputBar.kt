@@ -90,6 +90,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.local.entity.SkillEntity
+import com.example.data.model.ModelCapabilities
 import com.example.data.util.AttachmentTypes
 import com.example.data.util.AttachmentUploadStatus
 import com.example.data.util.ImageProcessor
@@ -113,10 +114,12 @@ fun ChatInputBar(
   onCancelEdit: () -> Unit = {},
   pendingAttachments: List<PendingAttachment> = emptyList(),
   isGeminiActive: Boolean = true,
+  modelCapabilities: ModelCapabilities = ModelCapabilities.GEMINI_DEFAULT,
   onAttachCameraClick: () -> Unit = {},
   onAttachPhotosClick: () -> Unit = {},
   onAttachFilesClick: () -> Unit = {},
   onAttachUnsupportedClick: () -> Unit = {},
+  onAttachOptionUnavailable: (String) -> Unit = {},
   onRemoveAttachment: (String) -> Unit = {},
   onRetryAttachmentUpload: (String) -> Unit = {},
   hasEnabledSkills: Boolean = false,
@@ -358,20 +361,16 @@ fun ChatInputBar(
               IconButton(
                 onClick = {
                   haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                  if (isGeminiActive) {
-                    showAttachMenu = true
-                  } else {
-                    onAttachUnsupportedClick()
-                  }
+                  showAttachMenu = true
                 },
                 enabled = !isGenerating,
-                modifier = Modifier.size(42.dp).testTag("attach_files_button"),
+                modifier = Modifier.size(48.dp).testTag("attach_files_button"),
               ) {
                 Icon(
                   imageVector = Icons.Rounded.Add,
                   contentDescription = stringResource(R.string.cd_attach_files),
                   tint =
-                    if (isGeminiActive && !isGenerating) MaterialTheme.colorScheme.onSurfaceVariant
+                    if (!isGenerating) MaterialTheme.colorScheme.onSurfaceVariant
                     else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
                   modifier = Modifier.size(24.dp),
                 )
@@ -382,32 +381,75 @@ fun ChatInputBar(
                 onDismissRequest = { showAttachMenu = false },
                 modifier = Modifier.testTag("attach_options_menu"),
               ) {
+                val imageSupported = modelCapabilities.supportsImage
+                val visionRequiredText = stringResource(R.string.chat_attach_requires_vision)
                 DropdownMenuItem(
-                  text = { Text(stringResource(R.string.chat_attach_camera)) },
+                  text = {
+                    Column {
+                      Text(stringResource(R.string.chat_attach_camera))
+                      if (!imageSupported) {
+                        Text(
+                          text = visionRequiredText,
+                          style = MaterialTheme.typography.labelSmall,
+                          color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                      }
+                    }
+                  },
                   leadingIcon = {
                     Icon(imageVector = Icons.Outlined.PhotoCamera, contentDescription = null)
                   },
+                  enabled = imageSupported,
                   onClick = {
                     showAttachMenu = false
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    onAttachCameraClick()
+                    if (imageSupported) {
+                      onAttachCameraClick()
+                    } else {
+                      onAttachOptionUnavailable(visionRequiredText)
+                    }
                   },
                   modifier = Modifier.testTag("attach_option_camera"),
                 )
                 DropdownMenuItem(
-                  text = { Text(stringResource(R.string.chat_attach_photos)) },
+                  text = {
+                    Column {
+                      Text(stringResource(R.string.chat_attach_photos))
+                      if (!imageSupported) {
+                        Text(
+                          text = visionRequiredText,
+                          style = MaterialTheme.typography.labelSmall,
+                          color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                      }
+                    }
+                  },
                   leadingIcon = {
                     Icon(imageVector = Icons.Outlined.PhotoLibrary, contentDescription = null)
                   },
+                  enabled = imageSupported,
                   onClick = {
                     showAttachMenu = false
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    onAttachPhotosClick()
+                    if (imageSupported) {
+                      onAttachPhotosClick()
+                    } else {
+                      onAttachOptionUnavailable(visionRequiredText)
+                    }
                   },
                   modifier = Modifier.testTag("attach_option_photos"),
                 )
                 DropdownMenuItem(
-                  text = { Text(stringResource(R.string.chat_attach_files)) },
+                  text = {
+                    Column {
+                      Text(stringResource(R.string.chat_attach_files))
+                      Text(
+                        text = stringResource(R.string.chat_attach_files_docs_code),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      )
+                    }
+                  },
                   leadingIcon = {
                     Icon(imageVector = Icons.Outlined.FolderOpen, contentDescription = null)
                   },

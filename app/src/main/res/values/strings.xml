@@ -86,6 +86,9 @@
     <string name="chat_code_exported">Saved %1$s</string>
     <string name="chat_code_export_failed">Could not export code file</string>
     <string name="model_fast_badge">Fast</string>
+    <string name="model_vision_badge">Vision</string>
+    <string name="chat_attach_requires_vision">Requires a vision model</string>
+    <string name="chat_attach_files_docs_code">Text, code, PDF, ZIP</string>
     <string name="chat_skill_pill">Skill: %1$s</string>
     <string name="chat_skill_creator_active_pill">Active: Skill Creator</string>
     <string name="cd_clear_pinned_skill">Clear active skill</string>

@@ -1004,6 +1004,9 @@ private fun OpenRouterModelPickerSheet(
                   if (model.isFastModel()) {
                     FastModelBadge()
                   }
+                  if (model.capabilities.supportsImage) {
+                    VisionModelBadge()
+                  }
                 }
                 Text(
                   text = model.id,
@@ -1040,6 +1043,22 @@ private fun FastModelBadge(modifier: Modifier = Modifier) {
       text = stringResource(R.string.model_fast_badge),
       style = MaterialTheme.typography.labelSmall,
       color = MaterialTheme.colorScheme.onPrimaryContainer,
+      modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+    )
+  }
+}
+
+@Composable
+private fun VisionModelBadge(modifier: Modifier = Modifier) {
+  Surface(
+    shape = RoundedCornerShape(6.dp),
+    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f),
+    modifier = modifier.testTag("vision_model_badge"),
+  ) {
+    Text(
+      text = stringResource(R.string.model_vision_badge),
+      style = MaterialTheme.typography.labelSmall,
+      color = MaterialTheme.colorScheme.onSecondaryContainer,
       modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
     )
   }

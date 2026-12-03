@@ -151,6 +151,12 @@ interface ChatDao {
     uploadedAt: Long?,
   )
 
+  @Query("SELECT EXISTS(SELECT 1 FROM message_attachments WHERE localPath = :localPath)")
+  suspend fun isAttachmentPathReferenced(localPath: String): Boolean
+
+  @Query("SELECT EXISTS(SELECT 1 FROM messages WHERE imageUri = :localPath)")
+  suspend fun isMessageImagePathReferenced(localPath: String): Boolean
+
   @Query(
     """
     UPDATE messages

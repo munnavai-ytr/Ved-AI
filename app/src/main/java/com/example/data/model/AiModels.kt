@@ -30,6 +30,33 @@ enum class ThemeMode(val id: String) {
 }
 
 /**
+ * Input attachment modalities supported by a model.
+ * Text, code, ZIP-extracted text, and extracted PDF text work across all models.
+ */
+@Immutable
+data class ModelCapabilities(
+  val supportsImage: Boolean = false,
+  val supportsAudio: Boolean = false,
+  val supportsVideo: Boolean = false,
+  val supportsPdfNative: Boolean = false,
+) {
+  val supportsAnyMedia: Boolean
+    get() = supportsImage || supportsAudio || supportsVideo || supportsPdfNative
+
+  companion object {
+    val GEMINI_DEFAULT =
+      ModelCapabilities(
+        supportsImage = true,
+        supportsAudio = true,
+        supportsVideo = true,
+        supportsPdfNative = true,
+      )
+
+    val TEXT_ONLY = ModelCapabilities()
+  }
+}
+
+/**
  * Descriptor for a selectable model under a specific [AiProvider].
  */
 @Immutable
@@ -39,6 +66,8 @@ data class AiModelInfo(
   val provider: AiProvider,
   val contextLength: Int? = null,
   val isFree: Boolean = false,
+  val capabilities: ModelCapabilities =
+    if (provider == AiProvider.GEMINI) ModelCapabilities.GEMINI_DEFAULT else ModelCapabilities.TEXT_ONLY,
 ) {
   fun isFastModel(): Boolean {
     val combined = "$id $name".lowercase()
@@ -62,12 +91,14 @@ val FallbackGeminiModels: List<AiModelInfo> =
       name = "Gemini Flash (Latest)",
       provider = AiProvider.GEMINI,
       contextLength = 1_048_576,
+      capabilities = ModelCapabilities.GEMINI_DEFAULT,
     ),
     AiModelInfo(
       id = "gemini-pro-latest",
       name = "Gemini Pro (Latest)",
       provider = AiProvider.GEMINI,
       contextLength = 1_048_576,
+      capabilities = ModelCapabilities.GEMINI_DEFAULT,
     ),
   )
 
@@ -81,18 +112,27 @@ val FallbackOpenRouterModels: List<AiModelInfo> =
       name = "Google: Gemini 2.5 Flash",
       provider = AiProvider.OPENROUTER,
       contextLength = 1_048_576,
+      capabilities =
+        ModelCapabilities(
+          supportsImage = true,
+          supportsAudio = true,
+          supportsVideo = true,
+          supportsPdfNative = true,
+        ),
     ),
     AiModelInfo(
       id = "openai/gpt-4o-mini",
       name = "OpenAI: GPT-4o Mini",
       provider = AiProvider.OPENROUTER,
       contextLength = 128_000,
+      capabilities = ModelCapabilities(supportsImage = true),
     ),
     AiModelInfo(
       id = "anthropic/claude-sonnet-4",
       name = "Anthropic: Claude Sonnet 4",
       provider = AiProvider.OPENROUTER,
       contextLength = 200_000,
+      capabilities = ModelCapabilities(supportsImage = true, supportsPdfNative = true),
     ),
     AiModelInfo(
       id = "meta-llama/llama-3.3-70b-instruct:free",
@@ -100,5 +140,6 @@ val FallbackOpenRouterModels: List<AiModelInfo> =
       provider = AiProvider.OPENROUTER,
       contextLength = 131_072,
       isFree = true,
+      capabilities = ModelCapabilities.TEXT_ONLY,
     ),
   )

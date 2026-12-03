@@ -11,6 +11,7 @@ import com.example.data.local.entity.MessageWithAttachments
 import com.example.data.local.entity.SkillEntity
 import com.example.data.model.AiProvider
 import com.example.data.model.FallbackGeminiModels
+import com.example.data.model.ModelCapabilities
 import com.example.data.preferences.UserPreferences
 import com.example.data.repository.ChatRepository
 import com.example.data.repository.DeletedConversationBackup
@@ -20,6 +21,7 @@ import com.example.data.util.AttachmentProcessor
 import com.example.data.util.AttachmentTypes
 import com.example.data.util.AttachmentUploadStatus
 import com.example.data.util.CodeModeHelper
+import com.example.data.util.PdfExtractionResult
 import com.example.data.util.PendingAttachment
 import com.example.data.util.SkillCreatorHelper
 import com.example.data.util.SlashCommandSuggestion
@@ -29,6 +31,7 @@ import com.example.service.CreatedSkillBannerState
 import com.example.service.GenerationMetaState
 import com.example.service.GenerationRequest
 import com.example.service.SuggestedRepliesState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
@@ -74,6 +77,7 @@ data class ChatUiState(
   val isGenerating: Boolean = false,
   val activeProvider: AiProvider = AiProvider.GEMINI,
   val activeModelId: String = FallbackGeminiModels.first().id,
+  val activeModelCapabilities: ModelCapabilities = ModelCapabilities.GEMINI_DEFAULT,
   val hasActiveApiKey: Boolean = true,
   val editingMessageId: String? = null,
   val pendingAttachments: List<PendingAttachment> = emptyList(),
@@ -231,6 +235,20 @@ class ChatViewModel(
 
   init {
     viewModelScope.launch {
+      preferencesFlow
+        .map { it.activeProvider to it.activeModelId }
+        .distinctUntilChanged()
+        .collect { (provider, modelId) ->
+          if (provider == AiProvider.OPENROUTER) {
+            repository.resolveModelCapabilities(
+              provider = provider,
+              modelId = modelId,
+              fetchIfMissing = true,
+            )
+          }
+        }
+    }
+    viewModelScope.launch {
       generationCoordinator.skillCreationError.collect { errorMsg ->
         _events.tryEmit(ChatUiEvent.ShowMessage(errorMsg))
       }
@@ -315,12 +333,14 @@ class ChatViewModel(
     }
 
   private val engineMetaFlow =
-    combine(preferencesFlow, hasActiveApiKeyFlow, hasE2bKeyFlow, enabledSkillsFlow) {
-      prefs,
-      hasKey,
-      hasE2bKey,
-      skills ->
-      EngineMeta(prefs, hasKey, hasE2bKey, skills)
+    combine(
+      preferencesFlow,
+      hasActiveApiKeyFlow,
+      hasE2bKeyFlow,
+      enabledSkillsFlow,
+      repository.observeOpenRouterCapabilities(),
+    ) { prefs, hasKey, hasE2bKey, skills, openRouterCaps ->
+      EngineMeta(prefs, hasKey, hasE2bKey, skills, openRouterCaps)
     }
 
   private val conversationListsFlow =
@@ -383,6 +403,12 @@ class ChatViewModel(
               banner.conversationId == activeId &&
               messages.any { it.message.id == banner.messageId }
           }
+        val resolvedCapabilities =
+          if (engineMeta.prefs.activeProvider == AiProvider.GEMINI) {
+            ModelCapabilities.GEMINI_DEFAULT
+          } else {
+            engineMeta.openRouterCaps[engineMeta.prefs.activeModelId] ?: ModelCapabilities.TEXT_ONLY
+          }
         ChatUiState(
           conversations = drawerConversations,
           folders = convLists.folders,
@@ -396,6 +422,7 @@ class ChatViewModel(
           isGenerating = genMeta.isGenerating,
           activeProvider = engineMeta.prefs.activeProvider,
           activeModelId = engineMeta.prefs.activeModelId,
+          activeModelCapabilities = resolvedCapabilities,
           hasActiveApiKey = engineMeta.hasKey,
           editingMessageId = composer.editingMessageId,
           pendingAttachments = composer.pendingAttachments,
@@ -517,19 +544,25 @@ class ChatViewModel(
   }
 
   fun cancelEditing() {
+    val cleared = _pendingAttachments.value
     _editingMessageId.value = null
     _inputText.value = ""
     _pendingAttachments.value = emptyList()
+    clearAndCleanupDraftAttachments(cleared)
   }
 
   fun attachFiles(uris: List<Uri>) {
     if (uris.isEmpty()) return
     viewModelScope.launch {
       val prefs = repository.getCurrentPreferences()
-      if (prefs.activeProvider != AiProvider.GEMINI) {
-        _events.tryEmit(ChatUiEvent.ShowMessage("File attachments are only supported with Gemini"))
-        return@launch
-      }
+      val provider = prefs.activeProvider
+      val modelId = prefs.activeModelId
+      val capabilities =
+        repository.resolveModelCapabilities(
+          provider = provider,
+          modelId = modelId,
+          fetchIfMissing = provider == AiProvider.OPENROUTER,
+        )
 
       _isPreparingAttachments.value = true
       try {
@@ -541,6 +574,13 @@ class ChatViewModel(
           when (val result = repository.prepareAttachment(uri, currentList)) {
             is AttachmentPrepareResult.Success -> {
               val att = result.attachment
+              val unsupportedReason =
+                validateAttachmentForModel(att, provider, modelId, capabilities)
+              if (unsupportedReason != null) {
+                repository.deleteUnreferencedAttachmentFile(att.localPath)
+                if (firstError == null) firstError = unsupportedReason
+                continue
+              }
               currentList = currentList + att
               _pendingAttachments.value = currentList
               if (att.needsCloudUpload) {
@@ -555,22 +595,45 @@ class ChatViewModel(
               }
             }
             is AttachmentPrepareResult.ZipExtracted -> {
-              currentList = currentList + result.attachments
-              _pendingAttachments.value = currentList
+              val accepted = mutableListOf<PendingAttachment>()
+              var rejectedMediaCount = 0
               for (att in result.attachments) {
-                if (att.needsCloudUpload) {
-                  startBackgroundUpload(att)
+                val reason = validateAttachmentForModel(att, provider, modelId, capabilities)
+                if (reason == null) {
+                  accepted.add(att)
+                } else {
+                  rejectedMediaCount++
+                  repository.deleteUnreferencedAttachmentFile(att.localPath)
                 }
               }
-              if (firstInfo == null) {
-                firstInfo = result.summaryMessage
+              if (accepted.isEmpty()) {
+                if (firstError == null) {
+                  firstError =
+                    "Extracted files from \"${result.archiveName}\" require capabilities not supported by \"$modelId\"."
+                }
+              } else {
+                currentList = currentList + accepted
+                _pendingAttachments.value = currentList
+                for (att in accepted) {
+                  if (att.needsCloudUpload) {
+                    startBackgroundUpload(att)
+                  }
+                }
+                if (firstInfo == null) {
+                  firstInfo =
+                    if (rejectedMediaCount > 0) {
+                      "${result.summaryMessage} ($rejectedMediaCount unsupported media files skipped)"
+                    } else {
+                      result.summaryMessage
+                    }
+                }
+                if (result.isPrimarilyCode && !_isCodeMode.value && !codeModeSuggestedInSession) {
+                  codeModeSuggestedInSession = true
+                  _showCodeModeSuggestion.value = true
+                }
               }
               if (result.nestedZipCount > 0) {
                 sawNestedZip = true
-              }
-              if (result.isPrimarilyCode && !_isCodeMode.value && !codeModeSuggestedInSession) {
-                codeModeSuggestedInSession = true
-                _showCodeModeSuggestion.value = true
               }
             }
             is AttachmentPrepareResult.Failure -> {
@@ -594,6 +657,40 @@ class ChatViewModel(
     }
   }
 
+  private suspend fun validateAttachmentForModel(
+    att: PendingAttachment,
+    provider: AiProvider,
+    modelId: String,
+    capabilities: ModelCapabilities,
+  ): String? {
+    if (provider == AiProvider.GEMINI) return null
+    return when (att.type) {
+      AttachmentTypes.TEXT -> null
+      AttachmentTypes.IMAGE ->
+        if (capabilities.supportsImage) null
+        else "Model \"$modelId\" does not support images. Switch to a vision model or Gemini."
+      AttachmentTypes.AUDIO ->
+        if (capabilities.supportsAudio) null
+        else "Model \"$modelId\" does not support audio attachments."
+      AttachmentTypes.VIDEO ->
+        if (capabilities.supportsVideo) null
+        else "Model \"$modelId\" does not support video attachments."
+      AttachmentTypes.PDF -> {
+        if (capabilities.supportsPdfNative) return null
+        when (val extracted = repository.extractPdfText(att.localPath)) {
+          is PdfExtractionResult.Success -> null
+          is PdfExtractionResult.Encrypted ->
+            "\"${att.displayName}\" is password-protected and cannot be read."
+          is PdfExtractionResult.EmptyOrScanned ->
+            "\"${att.displayName}\" has no selectable text (scanned PDF) and model \"$modelId\" cannot read image PDFs. Switch to Gemini or a PDF-capable model."
+          is PdfExtractionResult.Error ->
+            extracted.message
+        }
+      }
+      else -> null
+    }
+  }
+
   fun retryAttachmentUpload(attachmentId: String) {
     val target = _pendingAttachments.value.firstOrNull { it.id == attachmentId } ?: return
     val reset =
@@ -608,7 +705,30 @@ class ChatViewModel(
 
   fun removePendingAttachment(attachmentId: String) {
     uploadJobs.remove(attachmentId)?.cancel()
+    val removed = _pendingAttachments.value.firstOrNull { it.id == attachmentId }
     _pendingAttachments.value = _pendingAttachments.value.filterNot { it.id == attachmentId }
+    if (removed != null) {
+      viewModelScope.launch(Dispatchers.IO) {
+        repository.deleteUnreferencedAttachmentFile(removed.localPath)
+        if (removed.needsCloudUpload && removed.storageUrl != null) {
+          repository.deleteCloudAttachmentObject(removed.id, removed.displayName)
+        }
+      }
+    }
+  }
+
+  private fun clearAndCleanupDraftAttachments(attachments: List<PendingAttachment>) {
+    uploadJobs.values.forEach { it.cancel() }
+    uploadJobs.clear()
+    if (attachments.isEmpty()) return
+    viewModelScope.launch(Dispatchers.IO) {
+      for (att in attachments) {
+        repository.deleteUnreferencedAttachmentFile(att.localPath)
+        if (att.needsCloudUpload && att.storageUrl != null) {
+          repository.deleteCloudAttachmentObject(att.id, att.displayName)
+        }
+      }
+    }
   }
 
   private fun startBackgroundUpload(attachment: PendingAttachment) {
@@ -648,6 +768,8 @@ class ChatViewModel(
                 )
               }
             }
+        } catch (ce: CancellationException) {
+          throw ce
         } finally {
           uploadJobs.remove(attachment.id)
         }
@@ -664,7 +786,9 @@ class ChatViewModel(
   }
 
   fun notifyAttachmentsUnsupportedForOpenRouter() {
-    _events.tryEmit(ChatUiEvent.ShowMessage("File attachments are only supported with Gemini"))
+    _events.tryEmit(
+      ChatUiEvent.ShowMessage("Selected model does not support this attachment type. Switch to a vision model or Gemini.")
+    )
   }
 
   fun selectConversation(conversationId: String) {
@@ -673,9 +797,11 @@ class ChatViewModel(
       generationCoordinator.stopGeneration()
     }
     if (_activeConversationId.value != conversationId) {
+      val cleared = _pendingAttachments.value
       _editingMessageId.value = null
       _pendingAttachments.value = emptyList()
       _inputText.value = ""
+      clearAndCleanupDraftAttachments(cleared)
       generationCoordinator.clearSuggestedReplies()
       generationCoordinator.clearCreatedSkillBanner()
     }
@@ -688,9 +814,11 @@ class ChatViewModel(
     }
     generationCoordinator.clearSuggestedReplies()
     generationCoordinator.clearCreatedSkillBanner()
+    val cleared = _pendingAttachments.value
     _editingMessageId.value = null
     _pendingAttachments.value = emptyList()
     _inputText.value = ""
+    clearAndCleanupDraftAttachments(cleared)
     _activeConversationId.value = null
   }
 
@@ -738,10 +866,20 @@ class ChatViewModel(
         return@launch
       }
 
-      val hasBinaryAttachments = attachmentsToSend.any { it.type != AttachmentTypes.TEXT }
-      if (hasBinaryAttachments && provider != AiProvider.GEMINI) {
-        _events.tryEmit(ChatUiEvent.ShowMessage("File attachments are only supported with Gemini"))
-        return@launch
+      if (attachmentsToSend.isNotEmpty() && provider != AiProvider.GEMINI) {
+        val capabilities =
+          repository.resolveModelCapabilities(
+            provider = provider,
+            modelId = modelId,
+            fetchIfMissing = true,
+          )
+        for (att in attachmentsToSend) {
+          val reason = validateAttachmentForModel(att, provider, modelId, capabilities)
+          if (reason != null) {
+            _events.tryEmit(ChatUiEvent.ShowMessage(reason))
+            return@launch
+          }
+        }
       }
 
       if (overridePrompt == null) {
@@ -970,9 +1108,11 @@ class ChatViewModel(
       }
       val backup = repository.deleteConversationWithBackup(conversationId)
       if (_activeConversationId.value == conversationId) {
+        val cleared = _pendingAttachments.value
         _activeConversationId.value = null
         _editingMessageId.value = null
         _pendingAttachments.value = emptyList()
+        clearAndCleanupDraftAttachments(cleared)
         generationCoordinator.clearSuggestedReplies()
       }
       if (backup != null) {
@@ -1012,9 +1152,11 @@ class ChatViewModel(
     viewModelScope.launch {
       val branched = repository.branchConversation(sourceConvId, messageId) ?: return@launch
       generationCoordinator.clearSuggestedReplies()
+      val cleared = _pendingAttachments.value
       _editingMessageId.value = null
       _pendingAttachments.value = emptyList()
       _inputText.value = ""
+      clearAndCleanupDraftAttachments(cleared)
       _activeConversationId.value = branched.id
       _events.tryEmit(ChatUiEvent.ShowMessage("Created branch: ${branched.title}"))
     }
@@ -1106,6 +1248,7 @@ class ChatViewModel(
     val hasKey: Boolean,
     val hasE2bKey: Boolean,
     val enabledSkills: List<SkillEntity>,
+    val openRouterCaps: Map<String, ModelCapabilities>,
   )
 
   private companion object {

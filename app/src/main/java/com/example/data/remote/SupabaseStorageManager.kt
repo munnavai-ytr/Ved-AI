@@ -3,6 +3,7 @@ package com.example.data.remote
 import android.util.Log
 import com.example.BuildConfig
 import com.example.data.preferences.UserPreferencesRepository
+import com.example.data.util.AttachmentProcessor
 import io.github.jan.supabase.SupabaseClient
 import io.github.jan.supabase.auth.Auth
 import io.github.jan.supabase.auth.auth
@@ -16,6 +17,7 @@ import io.ktor.http.ContentType
 import java.io.File
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.minutes
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
@@ -99,14 +101,20 @@ open class SupabaseStorageManager(
           )
 
       authMutex.withLock {
-        runCatching {
+        try {
           // Wait briefly for Auth plugin to load any persisted session from storage
-          runCatching { client.auth.awaitInitialization() }
+          try {
+            client.auth.awaitInitialization()
+          } catch (ce: CancellationException) {
+            throw ce
+          } catch (_: Throwable) {
+            // Initialization timeout or no persisted session; continue to sign-in
+          }
 
           val existingUserId = client.auth.currentUserOrNull()?.id
           if (!existingUserId.isNullOrBlank()) {
             persistUserIdIfChanged(existingUserId)
-            return@runCatching existingUserId
+            return@withContext Result.success(existingUserId)
           }
 
           client.auth.signInAnonymously()
@@ -115,7 +123,11 @@ open class SupabaseStorageManager(
               ?: throw IllegalStateException("Supabase anonymous sign-in returned no user ID.")
           persistUserIdIfChanged(signedInId)
           Log.i(TAG, "Authenticated anonymous Supabase session uid=${signedInId.take(8)}…")
-          signedInId
+          Result.success(signedInId)
+        } catch (ce: CancellationException) {
+          throw ce
+        } catch (t: Throwable) {
+          Result.failure(IllegalStateException(mapSupabaseError(t), t))
         }
       }
     }
@@ -153,15 +165,23 @@ open class SupabaseStorageManager(
           )
 
       val file = File(localPath)
-      if (!file.exists() || file.length() <= 0L) {
+      val fileLength = file.length()
+      if (!file.exists() || fileLength <= 0L) {
         return@withContext Result.failure(IllegalArgumentException("Local attachment file is missing."))
+      }
+      if (fileLength > AttachmentProcessor.MAX_CLOUD_SINGLE_FILE_BYTES) {
+        return@withContext Result.failure(
+          IllegalArgumentException(
+            "\"$displayName\" exceeds the 500 MB cloud upload size limit."
+          )
+        )
       }
 
       val userIdResult = ensureAnonymousSession()
       val userId = userIdResult.getOrElse { return@withContext Result.failure(it) }
 
       val objectPath = buildObjectPath(userId, attachmentId, displayName)
-      runCatching {
+      try {
         val bucket = client.storage.from(SupabaseConfig.ATTACHMENTS_BUCKET)
         val parsedContentType =
           runCatching { ContentType.parse(mimeType) }.getOrDefault(ContentType.Application.OctetStream)
@@ -187,10 +207,43 @@ open class SupabaseStorageManager(
             }
           }
 
-        runCatching { bucket.createSignedUrl(path = objectPath, expiresIn = 365.days) }
-          .getOrElse { bucket.publicUrl(objectPath) }
+        val url =
+          try {
+            bucket.createSignedUrl(path = objectPath, expiresIn = 365.days)
+          } catch (ce: CancellationException) {
+            throw ce
+          } catch (_: Throwable) {
+            bucket.publicUrl(objectPath)
+          }
+        Result.success(url)
+      } catch (ce: CancellationException) {
+        throw ce
+      } catch (t: Throwable) {
+        Log.e(TAG, "Cloud upload failed for $objectPath", t)
+        Result.failure(IllegalStateException(mapSupabaseError(t), t))
       }
     }
+
+  /**
+   * Best-effort cleanup of a previously uploaded cloud attachment when the user removes a pending
+   * draft before sending.
+   */
+  open suspend fun deleteAttachmentObject(
+    attachmentId: String,
+    displayName: String,
+  ) {
+    withContext(Dispatchers.IO) {
+      val client = getOrCreateClient() ?: return@withContext
+      val userId =
+        client.auth.currentUserOrNull()?.id
+          ?: runCatching { preferencesRepository.preferencesFlow.first().supabaseAnonymousUserId }
+            .getOrNull()
+          ?: return@withContext
+      val objectPath = buildObjectPath(userId, attachmentId, displayName)
+      runCatching { client.storage.from(SupabaseConfig.ATTACHMENTS_BUCKET).delete(objectPath) }
+        .onFailure { Log.w(TAG, "Best-effort cloud cleanup skipped for $objectPath: ${it.message}") }
+    }
+  }
 
   private suspend fun persistUserIdIfChanged(userId: String) {
     val stored = runCatching { preferencesRepository.preferencesFlow.first().supabaseAnonymousUserId }.getOrNull()
@@ -217,6 +270,25 @@ open class SupabaseStorageManager(
           .ifBlank { "attachment.bin" }
           .take(80)
       return "$userId/$attachmentId/$safeName"
+    }
+
+    internal fun mapSupabaseError(t: Throwable): String {
+      val msg = t.message?.trim().orEmpty()
+      val lower = msg.lowercase()
+      return when {
+        lower.contains("413") || lower.contains("payload too large") || lower.contains("exceeded the maximum allowed size") ->
+          "File exceeds the Supabase storage bucket size limit."
+        lower.contains("401") || lower.contains("403") || lower.contains("row-level security") || lower.contains("unauthorized") ->
+          "Cloud storage permission denied. Verify Supabase anonymous auth and bucket policies."
+        lower.contains("404") || lower.contains("bucket not found") ->
+          "Supabase storage bucket '${SupabaseConfig.ATTACHMENTS_BUCKET}' was not found."
+        lower.contains("timeout") || lower.contains("timed out") ->
+          "Cloud upload timed out. Check your connection and tap to retry."
+        lower.contains("unknownhost") || lower.contains("unable to resolve host") || lower.contains("network") ->
+          "Network error during cloud upload. Check your internet connection and retry."
+        msg.isNotBlank() -> msg
+        else -> "Cloud upload failed."
+      }
     }
   }
 }

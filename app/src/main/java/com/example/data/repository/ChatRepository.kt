@@ -19,12 +19,14 @@ import com.example.data.model.AiProvider
 import com.example.data.model.ChatBackup
 import com.example.data.model.FallbackGeminiModels
 import com.example.data.model.FallbackOpenRouterModels
+import com.example.data.model.ModelCapabilities
 import com.example.data.preferences.UserPreferences
 import com.example.data.preferences.UserPreferencesRepository
 import com.example.data.remote.GeminiApiService
 import com.example.data.remote.GeminiFilesUploader
 import com.example.data.remote.GeminiModelDto
 import com.example.data.remote.OpenRouterApiService
+import com.example.data.remote.OpenRouterCapabilityParser
 import com.example.data.remote.StreamChunk
 import com.example.data.remote.StreamingAiClient
 import com.example.data.remote.SupabaseStorageManager
@@ -38,6 +40,8 @@ import com.example.data.util.AttachmentTypes
 import com.example.data.util.AttachmentUploadStatus
 import com.example.data.util.ImageProcessor
 import com.example.data.util.MemoryPromptHelper
+import com.example.data.util.PdfExtractionResult
+import com.example.data.util.PdfTextExtractor
 import com.example.data.util.PendingAttachment
 import com.example.data.util.SkillCreatorHelper
 import com.example.data.util.SkillMatcher
@@ -45,7 +49,9 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
@@ -109,10 +115,30 @@ class ChatRepository(
 
   @Volatile private var cachedGeminiModels: List<AiModelInfo>? = null
   @Volatile private var cachedGeminiModelsKeyHash: Int = 0
+  private val _openRouterCapabilities =
+    MutableStateFlow(FallbackOpenRouterModels.associate { it.id to it.capabilities })
+  @Volatile private var openRouterModelsLoadedOnce = false
   private val systemSkillsSeeded = AtomicBoolean(false)
 
   val preferencesFlow: Flow<UserPreferences> = preferencesRepository.preferencesFlow
   val keyVersionFlow: StateFlow<Int> = apiKeyStore.keyVersion
+
+  fun observeOpenRouterCapabilities(): StateFlow<Map<String, ModelCapabilities>> =
+    _openRouterCapabilities.asStateFlow()
+
+  suspend fun resolveModelCapabilities(
+    provider: AiProvider,
+    modelId: String,
+    fetchIfMissing: Boolean = false,
+  ): ModelCapabilities {
+    if (provider == AiProvider.GEMINI) return ModelCapabilities.GEMINI_DEFAULT
+    _openRouterCapabilities.value[modelId]?.let { return it }
+    if (fetchIfMissing && !openRouterModelsLoadedOnce) {
+      fetchOpenRouterModels()
+      _openRouterCapabilities.value[modelId]?.let { return it }
+    }
+    return ModelCapabilities.TEXT_ONLY
+  }
 
   fun observeConversations(): Flow<List<ConversationEntity>> = chatDao.observeConversations()
 
@@ -510,6 +536,9 @@ class ChatRepository(
   ): AttachmentPrepareResult =
     AttachmentProcessor.prepareAttachment(appContext, uri, existingAttachments)
 
+  suspend fun extractPdfText(localPath: String): PdfExtractionResult =
+    PdfTextExtractor.extractText(appContext, localPath)
+
   suspend fun uploadAttachmentToSupabase(
     attachment: PendingAttachment,
     onProgress: (Float) -> Unit = {},
@@ -542,6 +571,21 @@ class ChatRepository(
         }
       }
     return result
+  }
+
+  suspend fun deleteCloudAttachmentObject(attachmentId: String, displayName: String) {
+    supabaseStorageManager.deleteAttachmentObject(attachmentId, displayName)
+  }
+
+  suspend fun deleteUnreferencedAttachmentFile(localPath: String?) {
+    if (localPath.isNullOrBlank()) return
+    withContext(Dispatchers.IO) {
+      val referencedInAttachments = chatDao.isAttachmentPathReferenced(localPath)
+      val referencedInMessages = chatDao.isMessageImagePathReferenced(localPath)
+      if (!referencedInAttachments && !referencedInMessages) {
+        AttachmentProcessor.deleteLocalFileQuietly(appContext, localPath)
+      }
+    }
   }
 
   suspend fun createConversation(
@@ -789,8 +833,18 @@ class ChatRepository(
   ): Flow<StreamChunk> = flow {
     val binaryBase64ByPath = mutableMapOf<String, String>()
     val geminiFileUriByPath = mutableMapOf<String, String>()
+    val externalUrlByPath = mutableMapOf<String, String>()
+    val extractedPdfTextByPath = mutableMapOf<String, String>()
     val textContentByPath = mutableMapOf<String, String>()
+    val omittedNotesByMessageId = mutableMapOf<String, MutableList<String>>()
     var totalBase64Bytes = 0L
+
+    val resolvedCapabilities =
+      resolveModelCapabilities(
+        provider = provider,
+        modelId = modelId,
+        fetchIfMissing = provider == AiProvider.OPENROUTER,
+      )
 
     val allAttachments = attachmentsByMessageId.values.flatten()
     if (allAttachments.isNotEmpty() || history.any { !it.imageUri.isNullOrBlank() }) {
@@ -799,13 +853,14 @@ class ChatRepository(
         if (allAttachments.isNotEmpty()) {
           var totalLoadedTextChars = 0L
           val maxMemoryTextChars = 3_000_000L
-          for (att in allAttachments) {
-            when (att.type) {
-              AttachmentTypes.IMAGE,
-              AttachmentTypes.PDF,
-              AttachmentTypes.AUDIO,
-              AttachmentTypes.VIDEO -> {
-                if (provider == AiProvider.GEMINI) {
+
+          if (provider == AiProvider.GEMINI) {
+            for (att in allAttachments) {
+              when (att.type) {
+                AttachmentTypes.IMAGE,
+                AttachmentTypes.PDF,
+                AttachmentTypes.AUDIO,
+                AttachmentTypes.VIDEO -> {
                   val needsFilesApi = att.sizeBytes > AttachmentProcessor.GEMINI_FILES_API_THRESHOLD_BYTES
                   if (needsFilesApi || !att.geminiFileUri.isNullOrBlank()) {
                     val cachedValid =
@@ -910,17 +965,206 @@ class ChatRepository(
                     }
                   }
                 }
-              }
-              AttachmentTypes.TEXT -> {
-                if (!textContentByPath.containsKey(att.localPath)) {
-                  if (totalLoadedTextChars < maxMemoryTextChars) {
-                    val content = AttachmentProcessor.readTextAttachmentContent(att.localPath)
-                    if (content != null) {
-                      totalLoadedTextChars += content.length
-                      textContentByPath[att.localPath] = content
+                AttachmentTypes.TEXT -> {
+                  if (!textContentByPath.containsKey(att.localPath)) {
+                    if (totalLoadedTextChars < maxMemoryTextChars) {
+                      val content = AttachmentProcessor.readTextAttachmentContent(att.localPath)
+                      if (content != null) {
+                        totalLoadedTextChars += content.length
+                        textContentByPath[att.localPath] = content
+                      }
+                    } else {
+                      textContentByPath[att.localPath] = "[Content omitted due to device memory budget]"
                     }
-                  } else {
-                    textContentByPath[att.localPath] = "[Content omitted due to device memory budget]"
+                  }
+                }
+              }
+            }
+          } else {
+            // OpenRouter: prioritize newest messages first for inline binary payload budget
+            val latestUserMsgId = history.lastOrNull { it.role == MessageEntity.ROLE_USER }?.id
+            for (msg in history.asReversed()) {
+              val msgAtts = attachmentsByMessageId[msg.id].orEmpty()
+              val isCurrentTurn = msg.id == latestUserMsgId
+              for (att in msgAtts) {
+                when (att.type) {
+                  AttachmentTypes.TEXT -> {
+                    if (!textContentByPath.containsKey(att.localPath)) {
+                      if (totalLoadedTextChars < maxMemoryTextChars) {
+                        val content = AttachmentProcessor.readTextAttachmentContent(att.localPath)
+                        if (content != null) {
+                          totalLoadedTextChars += content.length
+                          textContentByPath[att.localPath] = content
+                        }
+                      } else {
+                        textContentByPath[att.localPath] = "[Content omitted due to device memory budget]"
+                      }
+                    }
+                  }
+                  AttachmentTypes.PDF -> {
+                    if (!extractedPdfTextByPath.containsKey(att.localPath) &&
+                      !binaryBase64ByPath.containsKey(att.localPath)
+                    ) {
+                      when (val extracted = PdfTextExtractor.extractText(appContext, att.localPath)) {
+                        is PdfExtractionResult.Success -> {
+                          if (totalLoadedTextChars < maxMemoryTextChars) {
+                            totalLoadedTextChars += extracted.text.length
+                            extractedPdfTextByPath[att.localPath] = extracted.text
+                          } else {
+                            extractedPdfTextByPath[att.localPath] =
+                              "[PDF content omitted due to device memory budget]"
+                          }
+                        }
+                        is PdfExtractionResult.Encrypted -> {
+                          if (isCurrentTurn) {
+                            prepError = "\"${att.displayName}\" is password-protected and cannot be read."
+                            return@withContext
+                          } else {
+                            omittedNotesByMessageId
+                              .getOrPut(att.messageId) { mutableListOf() }
+                              .add("[Earlier PDF \"${att.displayName}\" omitted: password-protected]")
+                          }
+                        }
+                        is PdfExtractionResult.EmptyOrScanned,
+                        is PdfExtractionResult.Error -> {
+                          if (resolvedCapabilities.supportsPdfNative) {
+                            val b64 = AttachmentProcessor.readFileAsBase64(appContext, att.localPath)
+                            if (!b64.isNullOrBlank() &&
+                              totalBase64Bytes + b64.length <= AttachmentProcessor.MAX_REQUEST_BASE64_BYTES
+                            ) {
+                              totalBase64Bytes += b64.length
+                              binaryBase64ByPath[att.localPath] = b64
+                            } else if (isCurrentTurn) {
+                              prepError =
+                                "\"${att.displayName}\" exceeds the inline PDF limit for OpenRouter."
+                              return@withContext
+                            } else {
+                              omittedNotesByMessageId
+                                .getOrPut(att.messageId) { mutableListOf() }
+                                .add("[Earlier scanned PDF \"${att.displayName}\" omitted due to payload limit]")
+                            }
+                          } else if (isCurrentTurn) {
+                            val detail =
+                              if (extracted is PdfExtractionResult.Error) extracted.message
+                              else "\"${att.displayName}\" has no selectable text (scanned PDF) and model \"$modelId\" cannot read image PDFs. Switch to Gemini or a PDF-capable model."
+                            prepError = detail
+                            return@withContext
+                          } else {
+                            omittedNotesByMessageId
+                              .getOrPut(att.messageId) { mutableListOf() }
+                              .add("[Earlier PDF \"${att.displayName}\" omitted — selected model does not support scanned PDFs]")
+                          }
+                        }
+                      }
+                    }
+                  }
+                  AttachmentTypes.IMAGE -> {
+                    if (!resolvedCapabilities.supportsImage) {
+                      if (isCurrentTurn) {
+                        prepError =
+                          "Selected model \"$modelId\" does not support image attachments. Switch to a vision-capable model or Gemini."
+                        return@withContext
+                      } else {
+                        omittedNotesByMessageId
+                          .getOrPut(att.messageId) { mutableListOf() }
+                          .add("[Earlier image \"${att.displayName}\" omitted — selected model does not support images]")
+                      }
+                    } else if (!binaryBase64ByPath.containsKey(att.localPath) &&
+                      !externalUrlByPath.containsKey(att.localPath)
+                    ) {
+                      if (!att.storageUrl.isNullOrBlank()) {
+                        externalUrlByPath[att.localPath] = att.storageUrl
+                      } else {
+                        val b64 = AttachmentProcessor.readFileAsBase64(appContext, att.localPath)
+                        if (b64.isNullOrBlank()) {
+                          if (isCurrentTurn) {
+                            prepError = "Could not encode image \"${att.displayName}\"."
+                            return@withContext
+                          }
+                        } else if (totalBase64Bytes + b64.length > AttachmentProcessor.MAX_REQUEST_BASE64_BYTES) {
+                          if (isCurrentTurn) {
+                            prepError =
+                              "Combined image attachments exceed the 15 MB inline request limit."
+                            return@withContext
+                          } else {
+                            omittedNotesByMessageId
+                              .getOrPut(att.messageId) { mutableListOf() }
+                              .add("[Earlier image \"${att.displayName}\" omitted to stay within request size limit]")
+                          }
+                        } else {
+                          totalBase64Bytes += b64.length
+                          binaryBase64ByPath[att.localPath] = b64
+                        }
+                      }
+                    }
+                  }
+                  AttachmentTypes.AUDIO -> {
+                    if (!resolvedCapabilities.supportsAudio) {
+                      if (isCurrentTurn) {
+                        prepError =
+                          "Selected model \"$modelId\" does not support audio attachments."
+                        return@withContext
+                      } else {
+                        omittedNotesByMessageId
+                          .getOrPut(att.messageId) { mutableListOf() }
+                          .add("[Earlier audio \"${att.displayName}\" omitted — selected model does not support audio]")
+                      }
+                    } else if (!binaryBase64ByPath.containsKey(att.localPath)) {
+                      val b64 = AttachmentProcessor.readFileAsBase64(appContext, att.localPath)
+                      if (b64.isNullOrBlank() ||
+                        totalBase64Bytes + b64.length > AttachmentProcessor.MAX_REQUEST_BASE64_BYTES
+                      ) {
+                        if (isCurrentTurn) {
+                          prepError =
+                            "Audio \"${att.displayName}\" exceeds the 15 MB inline payload limit for OpenRouter."
+                          return@withContext
+                        } else {
+                          omittedNotesByMessageId
+                            .getOrPut(att.messageId) { mutableListOf() }
+                            .add("[Earlier audio \"${att.displayName}\" omitted due to payload limit]")
+                        }
+                      } else {
+                        totalBase64Bytes += b64.length
+                        binaryBase64ByPath[att.localPath] = b64
+                      }
+                    }
+                  }
+                  AttachmentTypes.VIDEO -> {
+                    if (!resolvedCapabilities.supportsVideo) {
+                      if (isCurrentTurn) {
+                        prepError =
+                          "Selected model \"$modelId\" does not support video attachments."
+                        return@withContext
+                      } else {
+                        omittedNotesByMessageId
+                          .getOrPut(att.messageId) { mutableListOf() }
+                          .add("[Earlier video \"${att.displayName}\" omitted — selected model does not support video]")
+                      }
+                    } else if (!externalUrlByPath.containsKey(att.localPath) &&
+                      !binaryBase64ByPath.containsKey(att.localPath)
+                    ) {
+                      if (!att.storageUrl.isNullOrBlank()) {
+                        externalUrlByPath[att.localPath] = att.storageUrl
+                      } else {
+                        val b64 = AttachmentProcessor.readFileAsBase64(appContext, att.localPath)
+                        if (b64.isNullOrBlank() ||
+                          totalBase64Bytes + b64.length > AttachmentProcessor.MAX_REQUEST_BASE64_BYTES
+                        ) {
+                          if (isCurrentTurn) {
+                            prepError =
+                              "Video \"${att.displayName}\" requires completed cloud upload or a <=11 MB inline file for OpenRouter."
+                            return@withContext
+                          } else {
+                            omittedNotesByMessageId
+                              .getOrPut(att.messageId) { mutableListOf() }
+                              .add("[Earlier video \"${att.displayName}\" omitted due to payload limit]")
+                          }
+                        } else {
+                          totalBase64Bytes += b64.length
+                          binaryBase64ByPath[att.localPath] = b64
+                        }
+                      }
+                    }
                   }
                 }
               }
@@ -929,10 +1173,11 @@ class ChatRepository(
         }
 
         // Legacy fallback for messages with imageUri but no rows in message_attachments
-        if (provider == AiProvider.GEMINI) {
-          for (msg in history) {
-            if (attachmentsByMessageId[msg.id].isNullOrEmpty() && !msg.imageUri.isNullOrBlank()) {
-              val uriStr = msg.imageUri
+        val latestUserMsgId = history.lastOrNull { it.role == MessageEntity.ROLE_USER }?.id
+        for (msg in history.asReversed()) {
+          if (attachmentsByMessageId[msg.id].isNullOrEmpty() && !msg.imageUri.isNullOrBlank()) {
+            val uriStr = msg.imageUri
+            if (provider == AiProvider.GEMINI) {
               if (!binaryBase64ByPath.containsKey(uriStr)) {
                 val b64 = ImageProcessor.encodeUriToBase64(appContext, uriStr)
                 if (!b64.isNullOrBlank()) {
@@ -943,6 +1188,30 @@ class ChatRepository(
                     return@withContext
                   }
                   binaryBase64ByPath[uriStr] = b64
+                }
+              }
+            } else {
+              if (!resolvedCapabilities.supportsImage) {
+                omittedNotesByMessageId
+                  .getOrPut(msg.id) { mutableListOf() }
+                  .add("[Earlier image attachment omitted — selected model does not support images]")
+              } else if (!binaryBase64ByPath.containsKey(uriStr)) {
+                val b64 = ImageProcessor.encodeUriToBase64(appContext, uriStr)
+                if (!b64.isNullOrBlank()) {
+                  if (totalBase64Bytes + b64.length > AttachmentProcessor.MAX_REQUEST_BASE64_BYTES) {
+                    if (msg.id == latestUserMsgId) {
+                      prepError =
+                        "Combined inline attachments in this conversation exceed the 15 MB request payload limit."
+                      return@withContext
+                    } else {
+                      omittedNotesByMessageId
+                        .getOrPut(msg.id) { mutableListOf() }
+                        .add("[Earlier image attachment omitted to stay within request size limit]")
+                    }
+                  } else {
+                    totalBase64Bytes += b64.length
+                    binaryBase64ByPath[uriStr] = b64
+                  }
                 }
               }
             }
@@ -971,6 +1240,10 @@ class ChatRepository(
         binaryBase64ByPath = binaryBase64ByPath,
         textContentByPath = textContentByPath,
         geminiFileUriByPath = geminiFileUriByPath,
+        externalUrlByPath = externalUrlByPath,
+        extractedPdfTextByPath = extractedPdfTextByPath,
+        omittedNotesByMessageId = omittedNotesByMessageId,
+        modelCapabilities = resolvedCapabilities,
         codeModeInstruction = codeModeInstruction,
         webSearchInstruction = webSearchInstruction,
         codeExecutionInstruction = codeExecutionInstruction,
@@ -1064,6 +1337,7 @@ class ChatRepository(
               provider = AiProvider.OPENROUTER,
               contextLength = dto.contextLength,
               isFree = isFree,
+              capabilities = OpenRouterCapabilityParser.parse(dto),
             )
           }
           .sortedWith(
@@ -1072,7 +1346,12 @@ class ChatRepository(
           )
           .toList()
 
-      if (mapped.isEmpty()) FallbackOpenRouterModels else mapped
+      val finalModels = if (mapped.isEmpty()) FallbackOpenRouterModels else mapped
+      openRouterModelsLoadedOnce = true
+      _openRouterCapabilities.value =
+        FallbackOpenRouterModels.associate { it.id to it.capabilities } +
+          finalModels.associate { it.id to it.capabilities }
+      finalModels
     }
 
   suspend fun formatConversationAsText(conversationId: String): String? {

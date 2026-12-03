@@ -4,6 +4,7 @@ import android.util.Log
 import com.example.data.local.entity.MessageAttachmentEntity
 import com.example.data.local.entity.MessageEntity
 import com.example.data.model.AiProvider
+import com.example.data.model.ModelCapabilities
 import com.example.data.util.AttachmentTypes
 import com.example.data.util.CodeModeHelper
 import com.example.data.util.MemoryPromptHelper
@@ -69,6 +70,11 @@ class StreamingAiClient(
     binaryBase64ByPath: Map<String, String> = emptyMap(),
     textContentByPath: Map<String, String> = emptyMap(),
     geminiFileUriByPath: Map<String, String> = emptyMap(),
+    externalUrlByPath: Map<String, String> = emptyMap(),
+    extractedPdfTextByPath: Map<String, String> = emptyMap(),
+    omittedNotesByMessageId: Map<String, List<String>> = emptyMap(),
+    modelCapabilities: ModelCapabilities =
+      if (provider == AiProvider.GEMINI) ModelCapabilities.GEMINI_DEFAULT else ModelCapabilities.TEXT_ONLY,
     codeModeInstruction: String = "",
     webSearchInstruction: String = "",
     codeExecutionInstruction: String = "",
@@ -138,8 +144,14 @@ class StreamingAiClient(
                   skillsIndexBlock = skillsIndexBlock,
                   activeSkillBlock = activeSkillBlock,
                   includeAccuracyAndMemory = true,
+                  imageBase64ByUri = imageBase64ByUri,
                   attachmentsByMessageId = attachmentsByMessageId,
+                  binaryBase64ByPath = binaryBase64ByPath,
                   textContentByPath = textContentByPath,
+                  externalUrlByPath = externalUrlByPath,
+                  extractedPdfTextByPath = extractedPdfTextByPath,
+                  omittedNotesByMessageId = omittedNotesByMessageId,
+                  modelCapabilities = modelCapabilities,
                   codeModeInstruction = codeModeInstruction,
                   webSearchInstruction = webSearchInstruction,
                   codeExecutionInstruction = codeExecutionInstruction,
@@ -599,8 +611,14 @@ class StreamingAiClient(
     skillsIndexBlock: String = "",
     activeSkillBlock: String = "",
     includeAccuracyAndMemory: Boolean = true,
+    imageBase64ByUri: Map<String, String> = emptyMap(),
     attachmentsByMessageId: Map<String, List<MessageAttachmentEntity>> = emptyMap(),
+    binaryBase64ByPath: Map<String, String> = emptyMap(),
     textContentByPath: Map<String, String> = emptyMap(),
+    externalUrlByPath: Map<String, String> = emptyMap(),
+    extractedPdfTextByPath: Map<String, String> = emptyMap(),
+    omittedNotesByMessageId: Map<String, List<String>> = emptyMap(),
+    modelCapabilities: ModelCapabilities = ModelCapabilities.TEXT_ONLY,
     codeModeInstruction: String = "",
     webSearchInstruction: String = "",
     codeExecutionInstruction: String = "",
@@ -623,16 +641,139 @@ class StreamingAiClient(
 
     for (msg in history) {
       if (msg.isError) continue
-      val combinedText =
+      val msgAttachments = attachmentsByMessageId[msg.id].orEmpty()
+      val baseCombinedText =
         buildMessageTextWithTextAttachments(
           baseContent = msg.content,
-          attachments = attachmentsByMessageId[msg.id].orEmpty(),
+          attachments = msgAttachments,
           textContentByPath = textContentByPath,
+          extractedPdfTextByPath = extractedPdfTextByPath,
           maxTotalChars = OPENROUTER_TEXT_ATTACHMENTS_CHAR_BUDGET,
         )
-      if (combinedText.isBlank()) continue
+      val omittedNotes = omittedNotesByMessageId[msg.id].orEmpty()
+      val combinedText =
+        if (omittedNotes.isEmpty()) {
+          baseCombinedText
+        } else {
+          buildString {
+            if (baseCombinedText.isNotBlank()) {
+              append(baseCombinedText)
+              append("\n\n")
+            }
+            append(omittedNotes.joinToString("\n"))
+          }
+        }
+
+      val mediaParts = mutableListOf<JSONObject>()
+      if (msgAttachments.isNotEmpty()) {
+        for (att in msgAttachments) {
+          when (att.type) {
+            AttachmentTypes.IMAGE -> {
+              if (modelCapabilities.supportsImage) {
+                val url = externalUrlByPath[att.localPath]
+                val base64 = binaryBase64ByPath[att.localPath] ?: imageBase64ByUri[att.localPath]
+                val imageUrl =
+                  when {
+                    !base64.isNullOrBlank() -> {
+                      val mime = att.mimeType.takeIf { it.startsWith("image/") } ?: "image/jpeg"
+                      "data:$mime;base64,$base64"
+                    }
+                    !url.isNullOrBlank() -> url
+                    else -> null
+                  }
+                if (imageUrl != null) {
+                  mediaParts.add(
+                    JSONObject()
+                      .put("type", "image_url")
+                      .put("image_url", JSONObject().put("url", imageUrl))
+                  )
+                }
+              }
+            }
+            AttachmentTypes.AUDIO -> {
+              if (modelCapabilities.supportsAudio) {
+                val base64 = binaryBase64ByPath[att.localPath]
+                if (!base64.isNullOrBlank()) {
+                  val format = inferOpenRouterAudioFormat(att.mimeType, att.displayName)
+                  mediaParts.add(
+                    JSONObject()
+                      .put("type", "input_audio")
+                      .put(
+                        "input_audio",
+                        JSONObject().put("data", base64).put("format", format),
+                      )
+                  )
+                }
+              }
+            }
+            AttachmentTypes.VIDEO -> {
+              if (modelCapabilities.supportsVideo) {
+                val url = externalUrlByPath[att.localPath]
+                val base64 = binaryBase64ByPath[att.localPath]
+                val videoUrl =
+                  when {
+                    !url.isNullOrBlank() -> url
+                    !base64.isNullOrBlank() -> {
+                      val mime = att.mimeType.takeIf { it.startsWith("video/") } ?: "video/mp4"
+                      "data:$mime;base64,$base64"
+                    }
+                    else -> null
+                  }
+                if (videoUrl != null) {
+                  mediaParts.add(
+                    JSONObject()
+                      .put("type", "video_url")
+                      .put("video_url", JSONObject().put("url", videoUrl))
+                  )
+                }
+              }
+            }
+            AttachmentTypes.PDF -> {
+              // Prefer extracted PDF text (already in combinedText); fall back to native file part only for scanned PDFs
+              if (!extractedPdfTextByPath.containsKey(att.localPath) && modelCapabilities.supportsPdfNative) {
+                val base64 = binaryBase64ByPath[att.localPath]
+                if (!base64.isNullOrBlank()) {
+                  mediaParts.add(
+                    JSONObject()
+                      .put("type", "file")
+                      .put(
+                        "file",
+                        JSONObject()
+                          .put("filename", att.displayName.ifBlank { "document.pdf" })
+                          .put("file_data", "data:application/pdf;base64,$base64"),
+                      )
+                  )
+                }
+              }
+            }
+          }
+        }
+      } else if (!msg.imageUri.isNullOrBlank() && modelCapabilities.supportsImage) {
+        val imageBase64 = msg.imageUri.let { imageBase64ByUri[it] ?: binaryBase64ByPath[it] }
+        if (!imageBase64.isNullOrBlank()) {
+          mediaParts.add(
+            JSONObject()
+              .put("type", "image_url")
+              .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$imageBase64"))
+          )
+        }
+      }
+
+      if (combinedText.isBlank() && mediaParts.isEmpty()) continue
       val role = if (msg.role == MessageEntity.ROLE_USER) "user" else "assistant"
-      messagesArray.put(JSONObject().put("role", role).put("content", combinedText))
+
+      if (mediaParts.isEmpty()) {
+        messagesArray.put(JSONObject().put("role", role).put("content", combinedText))
+      } else {
+        val contentArray = JSONArray()
+        val promptText =
+          combinedText.ifBlank { "Please analyze the attached file(s)." }
+        contentArray.put(JSONObject().put("type", "text").put("text", promptText))
+        for (part in mediaParts) {
+          contentArray.put(part)
+        }
+        messagesArray.put(JSONObject().put("role", role).put("content", contentArray))
+      }
     }
 
     val payload =
@@ -652,19 +793,39 @@ class StreamingAiClient(
       .build()
   }
 
+  private fun inferOpenRouterAudioFormat(mimeType: String, displayName: String): String {
+    val ext = displayName.substringAfterLast('.', "").lowercase()
+    return when {
+      mimeType.contains("wav") || ext == "wav" -> "wav"
+      mimeType.contains("ogg") || mimeType.contains("opus") || ext == "ogg" || ext == "opus" -> "ogg"
+      mimeType.contains("flac") || ext == "flac" -> "flac"
+      mimeType.contains("aac") || ext == "aac" -> "aac"
+      mimeType.contains("mp4") || ext == "m4a" -> "m4a"
+      else -> "mp3"
+    }
+  }
+
   private fun buildMessageTextWithTextAttachments(
     baseContent: String,
     attachments: List<MessageAttachmentEntity>,
     textContentByPath: Map<String, String>,
+    extractedPdfTextByPath: Map<String, String> = emptyMap(),
     maxTotalChars: Int,
   ): String {
     val textPairs =
-      attachments
-        .filter { it.type == AttachmentTypes.TEXT }
-        .mapNotNull { att ->
-          val content = textContentByPath[att.localPath] ?: return@mapNotNull null
-          att.displayName to content
+      attachments.mapNotNull { att ->
+        when (att.type) {
+          AttachmentTypes.TEXT -> {
+            val content = textContentByPath[att.localPath] ?: return@mapNotNull null
+            att.displayName to content
+          }
+          AttachmentTypes.PDF -> {
+            val extracted = extractedPdfTextByPath[att.localPath] ?: return@mapNotNull null
+            "${att.displayName} (extracted PDF text)" to extracted
+          }
+          else -> null
         }
+      }
     return CodeModeHelper.assembleCombinedTextAttachmentsWithCap(
       baseContent = baseContent,
       textAttachments = textPairs,

@@ -44,6 +44,7 @@ securityCrypto = "1.0.0"
 kotlinxSerializationJson = "1.8.0"
 supabaseBom = "3.1.1"
 ktor = "3.0.3"
+pdfboxAndroid = "2.0.27.0"
 
 
 [libraries]
@@ -105,6 +106,7 @@ supabase-auth = { group = "io.github.jan-tennert.supabase", name = "auth-kt" }
 supabase-storage = { group = "io.github.jan-tennert.supabase", name = "storage-kt" }
 supabase-postgrest = { group = "io.github.jan-tennert.supabase", name = "postgrest-kt" }
 ktor-client-android = { group = "io.ktor", name = "ktor-client-android", version.ref = "ktor" }
+pdfbox-android = { group = "com.tom-roush", name = "pdfbox-android", version.ref = "pdfboxAndroid" }
 
 
 [plugins]

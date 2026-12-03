@@ -273,10 +273,10 @@ fun ChatScreen(
   val documentPickerLauncher =
     rememberLauncherForActivityResult(
       contract = OpenableDocumentContract()
-    ) { uri ->
-      if (uri != null) {
-        persistReadPermissions(context, listOf(uri))
-        viewModel.attachFiles(listOf(uri))
+    ) { uris ->
+      if (uris.isNotEmpty()) {
+        persistReadPermissions(context, uris)
+        viewModel.attachFiles(uris)
       }
     }
 
@@ -461,9 +461,11 @@ fun ChatScreen(
   val onCancelEdit = remember(viewModel) { { viewModel.cancelEditing() } }
   val onRemoveAttachment =
     remember(viewModel) { { id: String -> viewModel.removePendingAttachment(id) } }
+  val activeModelCapabilities = uiState.activeModelCapabilities
+
   val onAttachCameraClick: () -> Unit =
     remember(
-      isGeminiActive,
+      activeModelCapabilities,
       context,
       cameraPermissionDeniedInSession,
       cameraPermissionLauncher,
@@ -472,7 +474,7 @@ fun ChatScreen(
       viewModel,
     ) {
       {
-        if (!isGeminiActive) {
+        if (!activeModelCapabilities.supportsImage) {
           viewModel.notifyAttachmentsUnsupportedForOpenRouter()
         } else if (
           ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
@@ -488,37 +490,37 @@ fun ChatScreen(
       }
     }
   val onAttachPhotosClick =
-    remember(isGeminiActive, photoPickerLauncher, viewModel) {
+    remember(activeModelCapabilities, photoPickerLauncher, viewModel) {
       {
-        if (isGeminiActive) {
-          photoPickerLauncher.launch(
-            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
-          )
-        } else {
+        if (!activeModelCapabilities.supportsImage) {
           viewModel.notifyAttachmentsUnsupportedForOpenRouter()
+        } else {
+          val mediaType =
+            if (activeModelCapabilities.supportsVideo) {
+              ActivityResultContracts.PickVisualMedia.ImageAndVideo
+            } else {
+              ActivityResultContracts.PickVisualMedia.ImageOnly
+            }
+          photoPickerLauncher.launch(PickVisualMediaRequest(mediaType))
         }
       }
     }
   val onAttachFilesClick =
-    remember(isGeminiActive, documentPickerLauncher, viewModel) {
+    remember(documentPickerLauncher) {
       {
-        if (isGeminiActive) {
-          documentPickerLauncher.launch(
-            arrayOf(
-              "application/zip",
-              "application/x-zip-compressed",
-              "image/*",
-              "application/pdf",
-              "text/*",
-              "application/json",
-              "audio/*",
-              "video/*",
-              "*/*",
-            )
+        documentPickerLauncher.launch(
+          arrayOf(
+            "application/zip",
+            "application/x-zip-compressed",
+            "image/*",
+            "application/pdf",
+            "text/*",
+            "application/json",
+            "audio/*",
+            "video/*",
+            "*/*",
           )
-        } else {
-          viewModel.notifyAttachmentsUnsupportedForOpenRouter()
-        }
+        )
       }
     }
   val onAttachUnsupportedClick =
@@ -890,10 +892,14 @@ fun ChatScreen(
           onCancelEdit = onCancelEdit,
           pendingAttachments = uiState.pendingAttachments,
           isGeminiActive = isGeminiActive,
+          modelCapabilities = activeModelCapabilities,
           onAttachCameraClick = onAttachCameraClick,
           onAttachPhotosClick = onAttachPhotosClick,
           onAttachFilesClick = onAttachFilesClick,
           onAttachUnsupportedClick = onAttachUnsupportedClick,
+          onAttachOptionUnavailable = { message ->
+            scope.launch { snackbarHostState.showSnackbar(message) }
+          },
           onRemoveAttachment = onRemoveAttachment,
           onRetryAttachmentUpload = viewModel::retryAttachmentUpload,
           hasEnabledSkills = uiState.enabledSkills.isNotEmpty(),
@@ -1239,7 +1245,7 @@ private fun ChatEmptyState(
   }
 }
 
-private class OpenableDocumentContract : ActivityResultContracts.OpenDocument() {
+private class OpenableDocumentContract : ActivityResultContracts.OpenMultipleDocuments() {
   override fun createIntent(context: Context, input: Array<String>): Intent {
     return super.createIntent(context, input).apply {
       addCategory(Intent.CATEGORY_OPENABLE)
